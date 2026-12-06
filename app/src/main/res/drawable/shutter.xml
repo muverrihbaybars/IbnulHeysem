@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <layer-list>
+            <item><shape android:shape="oval"><solid android:color="#FFFFFF" /></shape></item>
+            <item android:top="8dp" android:bottom="8dp" android:left="8dp" android:right="8dp">
+                <shape android:shape="oval"><solid android:color="#BDBDBD" /></shape>
+            </item>
+        </layer-list>
+    </item>
+    <item android:state_enabled="false">
+        <layer-list>
+            <item><shape android:shape="oval"><solid android:color="#80FFFFFF" /></shape></item>
+            <item android:top="8dp" android:bottom="8dp" android:left="8dp" android:right="8dp">
+                <shape android:shape="oval"><solid android:color="#80757575" /></shape>
+            </item>
+        </layer-list>
+    </item>
+    <item>
+        <layer-list>
+            <item><shape android:shape="oval"><solid android:color="#FFFFFF" /></shape></item>
+            <item android:top="6dp" android:bottom="6dp" android:left="6dp" android:right="6dp">
+                <shape android:shape="oval"><solid android:color="#000000" /></shape>
+            </item>
+            <item android:top="10dp" android:bottom="10dp" android:left="10dp" android:right="10dp">
+                <shape android:shape="oval"><solid android:color="#FFFFFF" /></shape>
+            </item>
+        </layer-list>
+    </item>
+</selector>

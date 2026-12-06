@@ -1,0 +1,505 @@
+package com.bee.ibnulheysem
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraMetadata
+import android.media.MediaActionSound
+import android.net.Uri
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.OrientationEventListener
+import android.view.TextureView
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import java.util.Locale
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+
+class MainActivity : Activity(), CameraListener {
+
+    companion object {
+        private const val REQ_CAMERA = 1
+        private const val ID_MAIN = "0"
+        private const val ID_FRONT = "1"
+        private const val ID_WIDE = "2"
+        private const val ID_MACRO = "3"
+
+        private val ISO_STEPS = intArrayOf(
+            50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800,
+            1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400
+        )
+        // saniye cinsinden
+        private val SHUTTER_STEPS = doubleArrayOf(
+            1.0 / 8000, 1.0 / 4000, 1.0 / 2000, 1.0 / 1000, 1.0 / 500, 1.0 / 250, 1.0 / 125,
+            1.0 / 60, 1.0 / 30, 1.0 / 15, 1.0 / 8, 1.0 / 4, 1.0 / 2,
+            1.0, 2.0, 4.0, 8.0, 15.0, 30.0
+        )
+        private val WB_MODES = listOf(
+            CameraMetadata.CONTROL_AWB_MODE_AUTO to "Oto",
+            CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT to "Akkor",
+            CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT to "Floresan",
+            CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT to "Gün ışığı",
+            CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT to "Bulutlu",
+            CameraMetadata.CONTROL_AWB_MODE_SHADE to "Gölge"
+        )
+    }
+
+    private lateinit var controller: CameraController
+    private lateinit var texture: TextureView
+    private lateinit var focusRing: FocusRingView
+    private lateinit var flash: View
+    private lateinit var txtInfo: TextView
+    private lateinit var txtStatus: TextView
+    private lateinit var btnRaw: TextView
+    private lateinit var btnPro: TextView
+    private lateinit var lensRow: LinearLayout
+    private lateinit var lensWide: TextView
+    private lateinit var lensMain: TextView
+    private lateinit var lensMacro: TextView
+    private lateinit var proPanel: LinearLayout
+    private lateinit var proChips: LinearLayout
+    private lateinit var proValue: TextView
+    private lateinit var proSeek: SeekBar
+    private lateinit var proAuto: TextView
+    private lateinit var shutter: ImageButton
+    private lateinit var thumb: ImageView
+
+    private lateinit var orientationListener: OrientationEventListener
+    private val sound = MediaActionSound()
+
+    private var backId = ID_MAIN
+    private var useFront = false
+    private val currentId get() = if (useFront) ID_FRONT else backId
+    private var started = false
+    private var busy = false
+    private var lastUri: Uri? = null
+
+    private val prefs by lazy { getSharedPreferences("ayarlar", MODE_PRIVATE) }
+
+    // ------------------------------------------------------------------ Pro denetimleri
+
+    private class ProItem(
+        val title: String,
+        val count: Int,
+        val autoPosition: Int,
+        val label: (Int) -> String,
+        val apply: (Int?) -> Unit,
+        var index: Int? = null,
+    ) {
+        lateinit var chip: TextView
+        fun valueText() = index?.let(label) ?: "Oto"
+    }
+
+    private var proItems: List<ProItem> = emptyList()
+    private var selectedPro: ProItem? = null
+
+    // ------------------------------------------------------------------ yaşam döngüsü
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        texture = findViewById(R.id.texture)
+        focusRing = findViewById(R.id.focusRing)
+        flash = findViewById(R.id.flash)
+        txtInfo = findViewById(R.id.txtInfo)
+        txtStatus = findViewById(R.id.txtStatus)
+        btnRaw = findViewById(R.id.btnRaw)
+        btnPro = findViewById(R.id.btnPro)
+        lensRow = findViewById(R.id.lensRow)
+        lensWide = findViewById(R.id.lensWide)
+        lensMain = findViewById(R.id.lensMain)
+        lensMacro = findViewById(R.id.lensMacro)
+        proPanel = findViewById(R.id.proPanel)
+        proChips = findViewById(R.id.proChips)
+        proValue = findViewById(R.id.proValue)
+        proSeek = findViewById(R.id.proSeek)
+        proAuto = findViewById(R.id.proAuto)
+        shutter = findViewById(R.id.shutter)
+        thumb = findViewById(R.id.thumb)
+
+        // Android 15 kenardan kenara çizer; sistem çubuklarına yer aç
+        val root = findViewById<View>(R.id.root)
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            v.setPadding(0, bars.top, 0, bars.bottom)
+            insets
+        }
+
+        // Önizleme kutusu 3:4 (sensör 4:3, dikey tutuluyor)
+        val width = resources.displayMetrics.widthPixels
+        findViewById<FrameLayout>(R.id.previewBox).layoutParams.height = width * 4 / 3
+
+        controller = CameraController(this, this)
+        controller.rawEnabled = prefs.getBoolean("raw", false)
+        backId = prefs.getString("lens", ID_MAIN) ?: ID_MAIN
+
+        lensWide.isEnabled = controller.isAvailable(ID_WIDE)
+        lensMacro.isEnabled = controller.isAvailable(ID_MACRO)
+        if ((backId == ID_WIDE && !lensWide.isEnabled) || (backId == ID_MACRO && !lensMacro.isEnabled)) backId = ID_MAIN
+
+        lensWide.setOnClickListener { switchBack(ID_WIDE) }
+        lensMain.setOnClickListener { switchBack(ID_MAIN) }
+        lensMacro.setOnClickListener { switchBack(ID_MACRO) }
+        findViewById<View>(R.id.flip).setOnClickListener {
+            if (busy) return@setOnClickListener
+            useFront = !useFront
+            reopen()
+        }
+
+        btnRaw.setOnClickListener {
+            controller.rawEnabled = !controller.rawEnabled
+            btnRaw.isSelected = controller.rawEnabled
+            prefs.edit().putBoolean("raw", controller.rawEnabled).apply()
+            toast(if (controller.rawEnabled) "JPEG + RAW (DNG)" else "Yalnız JPEG")
+        }
+        btnRaw.isSelected = controller.rawEnabled
+
+        btnPro.setOnClickListener {
+            val show = proPanel.visibility != View.VISIBLE
+            proPanel.visibility = if (show) View.VISIBLE else View.GONE
+            btnPro.isSelected = show
+        }
+
+        proSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val item = selectedPro ?: return
+                item.index = progress
+                item.apply(progress)
+                controller.updatePreview()
+                refreshPro()
+            }
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) {}
+        })
+        proAuto.setOnClickListener {
+            val item = selectedPro ?: return@setOnClickListener
+            item.index = null
+            item.apply(null)
+            proSeek.progress = item.autoPosition
+            controller.updatePreview()
+            refreshPro()
+        }
+
+        texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                if (started) openCurrent()
+            }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
+        texture.setOnTouchListener { v, e ->
+            if (e.action == MotionEvent.ACTION_UP) {
+                focusRing.show(e.x, e.y)
+                controller.focusAt(e.x / v.width, e.y / v.height)
+                v.performClick()
+            }
+            true
+        }
+
+        shutter.setOnClickListener { shoot() }
+        thumb.setOnClickListener { openLast() }
+
+        orientationListener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                controller.deviceOrientation = orientation
+            }
+        }
+        sound.load(MediaActionSound.SHUTTER_CLICK)
+        updateLensUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        orientationListener.enable()
+        loadLatestThumb()
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startCamera()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+        }
+    }
+
+    override fun onPause() {
+        orientationListener.disable()
+        started = false
+        controller.stop()
+        busy = false
+        shutter.isEnabled = true
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        sound.release()
+        super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startCamera()
+            else showStatus("Kamera izni olmadan çalışamıyorum")
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            if (event?.repeatCount == 0) shoot()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    // ------------------------------------------------------------------ kamera
+
+    private fun startCamera() {
+        if (started) return
+        started = true
+        controller.start()
+        if (texture.isAvailable) openCurrent()
+    }
+
+    private fun openCurrent() {
+        val st = texture.surfaceTexture ?: return
+        controller.settings.reset()
+        controller.open(currentId, st)
+        updateLensUi()
+    }
+
+    private fun reopen() {
+        if (started && texture.isAvailable) openCurrent() else updateLensUi()
+    }
+
+    private fun switchBack(id: String) {
+        if (busy) return
+        if (!useFront && backId == id) return
+        backId = id
+        useFront = false
+        prefs.edit().putString("lens", id).apply()
+        reopen()
+    }
+
+    private fun updateLensUi() {
+        lensRow.visibility = if (useFront) View.INVISIBLE else View.VISIBLE
+        lensWide.isSelected = backId == ID_WIDE
+        lensMain.isSelected = backId == ID_MAIN
+        lensMacro.isSelected = backId == ID_MACRO
+    }
+
+    private fun shoot() {
+        if (busy || !started) return
+        busy = true
+        shutter.isEnabled = false
+        controller.takePicture()
+    }
+
+    // ------------------------------------------------------------------ CameraListener
+
+    override fun onCameraReady(info: CameraInfo, rawActive: Boolean) {
+        btnRaw.isEnabled = rawActive
+        btnRaw.isSelected = controller.rawEnabled && rawActive
+        buildProItems(info)
+        hideStatus()
+    }
+
+    override fun onCameraError(message: String) {
+        toast(message)
+        // Gizli bir lens açılamazsa ana kameraya dön
+        if (!useFront && backId != ID_MAIN) {
+            if (backId == ID_WIDE) lensWide.isEnabled = false
+            if (backId == ID_MACRO) lensMacro.isEnabled = false
+            backId = ID_MAIN
+            prefs.edit().putString("lens", ID_MAIN).apply()
+            reopen()
+        } else {
+            showStatus(message)
+        }
+    }
+
+    override fun onLiveValues(iso: Int?, exposureNs: Long?, focusDiopters: Float?) {
+        val parts = mutableListOf<String>()
+        if (iso != null) parts.add("ISO $iso")
+        if (exposureNs != null) parts.add(formatShutter(exposureNs.toDouble() / 1e9))
+        if (focusDiopters != null && controller.info?.afAvailable == true) parts.add(formatFocus(focusDiopters))
+        txtInfo.text = parts.joinToString("  ·  ")
+    }
+
+    override fun onFocusResult(success: Boolean) = focusRing.result(success)
+
+    override fun onCaptureStarted(exposureNs: Long) {
+        sound.play(MediaActionSound.SHUTTER_CLICK)
+        flash.animate().cancel()
+        flash.alpha = 0.8f
+        flash.animate().alpha(0f).setDuration(220).start()
+        if (exposureNs >= 500_000_000L) {
+            showStatus("Pozlama ${formatShutter(exposureNs / 1e9)}  ·  telefonu sabit tutun")
+        }
+    }
+
+    override fun onPhotoSaved(uri: Uri?, error: String?) {
+        busy = false
+        shutter.isEnabled = true
+        hideStatus()
+        if (uri == null) {
+            toast(error ?: "Fotoğraf kaydedilemedi")
+            return
+        }
+        lastUri = uri
+        Thread {
+            val bmp = PhotoSaver.thumbnail(contentResolver, uri)
+            runOnUiThread { if (bmp != null) thumb.setImageBitmap(bmp) }
+        }.start()
+    }
+
+    override fun onRawSaved(ok: Boolean) {
+        if (!ok) toast("DNG kaydedilemedi")
+    }
+
+    // ------------------------------------------------------------------ Pro paneli
+
+    private fun buildProItems(ci: CameraInfo) {
+        val s = controller.settings
+        val items = mutableListOf<ProItem>()
+
+        if (ci.manualSensor) {
+            val isoRange = ci.isoRange
+            val isos = ISO_STEPS.filter { isoRange == null || it in isoRange.lower..isoRange.upper }
+            if (isos.isNotEmpty()) {
+                items.add(ProItem("ISO", isos.size, isos.indexOfFirst { it >= 100 }.coerceAtLeast(0),
+                    { i -> isos[i].toString() + if (isos[i] > 800) "*" else "" },
+                    { i -> s.iso = i?.let { isos[it] } }))
+            }
+            val expRange = ci.expRange
+            val shutters = SHUTTER_STEPS.filter {
+                val ns = (it * 1e9).roundToLong()
+                expRange == null || ns in expRange.lower..expRange.upper
+            }
+            if (shutters.isNotEmpty()) {
+                items.add(ProItem("Enstantane", shutters.size, shutters.indexOfFirst { it >= 1.0 / 60 }.coerceAtLeast(0),
+                    { i -> formatShutter(shutters[i]) },
+                    { i -> s.exposureNs = i?.let { (shutters[it] * 1e9).roundToLong() } }))
+            }
+        }
+
+        if (ci.afAvailable) {
+            items.add(ProItem("Odak", 101, 0,
+                { i -> formatFocus(ci.minFocus * i / 100f) },
+                { i -> s.focusDiopters = i?.let { ci.minFocus * it / 100f } }))
+        }
+
+        val wbs = WB_MODES.filter { ci.awbModes.contains(it.first) }
+        if (wbs.size > 1) {
+            items.add(ProItem("BD", wbs.size, 0,
+                { i -> wbs[i].second },
+                { i -> s.awbMode = i?.let { wbs[it].first } ?: CameraMetadata.CONTROL_AWB_MODE_AUTO }))
+        }
+
+        val ev = ci.evRange
+        if (ev.upper > ev.lower) {
+            val step = ci.evStep.toFloat()
+            items.add(ProItem("EV", ev.upper - ev.lower + 1, -ev.lower,
+                { i -> String.format(Locale("tr"), "%+.1f", (ev.lower + i) * step) },
+                { i -> s.evIndex = i?.let { ev.lower + it } ?: 0 }))
+        }
+
+        proItems = items
+        proChips.removeAllViews()
+        val density = resources.displayMetrics.density
+        for (item in items) {
+            val chip = TextView(this, null, 0, R.style.Pill)
+            chip.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, (34 * density).roundToInt()
+            ).apply { marginStart = (3 * density).roundToInt(); marginEnd = (3 * density).roundToInt() }
+            chip.textSize = 13f
+            chip.setOnClickListener { selectPro(item) }
+            item.chip = chip
+            proChips.addView(chip)
+        }
+        selectPro(items.firstOrNull())
+    }
+
+    private fun selectPro(item: ProItem?) {
+        selectedPro = item
+        if (item != null) {
+            proSeek.max = item.count - 1
+            proSeek.progress = item.index ?: item.autoPosition
+        }
+        refreshPro()
+    }
+
+    private fun refreshPro() {
+        for (it in proItems) {
+            it.chip.text = "${it.title} ${it.valueText()}"
+            it.chip.isSelected = it === selectedPro
+        }
+        val item = selectedPro
+        proSeek.isEnabled = item != null
+        proValue.text = item?.valueText() ?: ""
+        proAuto.isSelected = item?.index == null
+    }
+
+    // ------------------------------------------------------------------ yardımcılar
+
+    private fun formatShutter(seconds: Double): String =
+        if (seconds >= 0.95) {
+            if (seconds < 10) String.format(Locale("tr"), "%.1f\"", seconds).replace(",0\"", "\"")
+            else "${seconds.roundToInt()}\""
+        } else {
+            "1/${(1.0 / seconds).roundToInt()}"
+        }
+
+    private fun formatFocus(diopters: Float): String {
+        if (diopters < 0.05f) return "∞"
+        val m = 1f / diopters
+        return if (m < 1f) "${(m * 100).roundToInt()} cm" else String.format(Locale("tr"), "%.1f m", m)
+    }
+
+    private fun showStatus(text: String) {
+        txtStatus.text = text
+        txtStatus.visibility = View.VISIBLE
+    }
+
+    private fun hideStatus() {
+        txtStatus.visibility = View.GONE
+    }
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+
+    private fun loadLatestThumb() {
+        Thread {
+            val uri = PhotoSaver.latestJpeg(contentResolver) ?: return@Thread
+            val bmp = PhotoSaver.thumbnail(contentResolver, uri)
+            runOnUiThread {
+                if (lastUri == null) lastUri = uri
+                if (bmp != null) thumb.setImageBitmap(bmp)
+            }
+        }.start()
+    }
+
+    private fun openLast() {
+        val uri = lastUri ?: return toast("Henüz fotoğraf yok")
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "image/jpeg")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        } catch (e: Exception) {
+            toast("Galeri açılamadı")
+        }
+    }
+}

@@ -1,0 +1,54 @@
+name: APK derle
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Derle
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Sürüm adını hazırla
+        if: success()
+        run: |
+          PREFIX=$(grep '^appVersionPrefix=' gradle.properties | cut -d= -f2)
+          echo "VERSION=$PREFIX.${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: APK'yı yayınla
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk "IbnulHeysem-$VERSION.apk"
+          gh release create "v$VERSION" "IbnulHeysem-$VERSION.apk" \
+            --title "İbnü'l Heysem $VERSION" \
+            --notes "Otomatik derleme #${{ github.run_number }} (${{ github.sha }})"
+
+      - name: Hata günlüğünü yayınla
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "build-log-${{ github.run_number }}" -y --cleanup-tag 2>/dev/null || true
+          tail -c 60000 build.log > hata.log || echo "build.log yok" > hata.log
+          gh release create "build-log-${{ github.run_number }}" hata.log \
+            --prerelease --title "Derleme hatası #${{ github.run_number }}" --notes "Derleme başarısız"
