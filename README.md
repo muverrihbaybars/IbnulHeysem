@@ -20,6 +20,23 @@ son 8 kare GPU'ya (OpenGL ES 3.1 compute) kopyalanır ve:
 
 RAW açıksa birleştirilmiş DNG de kaydedilir. Shader'lar `app/src/main/assets/shaders` altında.
 
+## Gece modu (v0.3)
+
+Üst çubuktaki **GECE** düğmesiyle açılır (ana, geniş, ön kamera). Deklanşöre basınca:
+
+1. Önizlemenin otomatik pozlamasından toplam ışık hedefi çıkarılır; kare başına en çok 1/5 sn ve
+   ISO 800 (gerçek analog sınır) olacak şekilde bölünür. 6–15 kare, toplam ~3 sn.
+   Pro modda ISO/enstantane elle verilmişse onlar kullanılır (sehpada uzun pozlama).
+2. Kareler art arda manuel pozlamayla çekilir (odak ve beyaz denge kilitli) ve geldikçe GPU'ya
+   kopyalanır.
+3. En net kare (gradyan enerjisi en yüksek) referans seçilir; titremeyle bulanık kareler referans olmaz.
+4. Frekans alanında Wiener birleştirme: 16x16 karolar, 8 piksel bindirme, yükseltilmiş kosinüs
+   penceresi; fark sensör gürültüsünden büyükse referansa yaklaşılır (`WIENER_K`).
+5. ISO 800 ve 1/5 sn yetmediyse eksik parlaklık birleştirmeden sonra dijital kazançla tamamlanır.
+
+Sentetik sınama (12 kare, ISO 800): gürültü 2,95 kat az (üst sınır 3,46), PSNR +7,4 dB,
+hareketli nesnede hayalet yok, bulanık kare en düşük netlik puanını aldı.
+
 ## Derleme
 
 `main` dalına her gönderimde GitHub Actions APK'yı derler ve **Releases** sayfasına koyar.

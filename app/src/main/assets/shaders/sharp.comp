@@ -1,0 +1,32 @@
+// Netlik ölçümü: gri görüntüde gradyan enerjisi. Her çalışma grubu kısmi toplamını yazar.
+// Gece modunda en net kare referans seçilir (el titremesiyle bulanıklaşan kareler elenir).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform highp sampler2D gray;
+layout(std430, binding = 6) writeonly buffer Part { float part[]; };
+uniform ivec2 uSize;
+uniform int uStep;   // örnekleme adımı (hız için)
+
+shared float s[256];
+
+void main() {
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    int li = l.y * 16 + l.x;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy) * uStep + 1;
+    float e = 0.0;
+    if (p.x < uSize.x - 1 && p.y < uSize.y - 1) {
+        float gx = texelFetch(gray, p + ivec2(1, 0), 0).r - texelFetch(gray, p - ivec2(1, 0), 0).r;
+        float gy = texelFetch(gray, p + ivec2(0, 1), 0).r - texelFetch(gray, p - ivec2(0, 1), 0).r;
+        e = gx * gx + gy * gy;   // kareler aynı pozlamada, normalleştirme gerekmez
+    }
+    s[li] = e;
+    barrier();
+    // barrier() döngü içinde kullanılamadığı için açık yazıldı
+    if (li < 128) s[li] += s[li + 128]; barrier();
+    if (li < 64) s[li] += s[li + 64]; barrier();
+    if (li < 32) s[li] += s[li + 32]; barrier();
+    if (li < 16) s[li] += s[li + 16]; barrier();
+    if (li < 8) s[li] += s[li + 8]; barrier();
+    if (li < 4) s[li] += s[li + 4]; barrier();
+    if (li < 2) s[li] += s[li + 2]; barrier();
+    if (li == 0) part[gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x] = s[0] + s[1];
+}

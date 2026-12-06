@@ -54,14 +54,17 @@ class ManualSettings {
 
 /** Bütün çağrılar ana iş parçacığında gelir. */
 interface CameraListener {
-    fun onCameraReady(info: CameraInfo, rawActive: Boolean, hdrCapable: Boolean)
+    fun onCameraReady(info: CameraInfo, rawActive: Boolean, hdrCapable: Boolean, nightCapable: Boolean)
     fun onCameraError(message: String)
     fun onLiveValues(iso: Int?, exposureNs: Long?, focusDiopters: Float?)
     fun onFocusResult(success: Boolean)
     fun onCaptureStarted(exposureNs: Long)
     fun onPhotoSaved(uri: Uri?, error: String?)
     fun onRawSaved(ok: Boolean)
-    fun onProcessing(frames: Int)
+    fun onProcessing(label: String, frames: Int)
+    /** Gece çekimi başladı: [frames] kare, kare başına [exposureNs], toplam yaklaşık [totalMs]. */
+    fun onNightStarted(frames: Int, exposureNs: Long, iso: Int, totalMs: Long)
+    fun onNightProgress(received: Int, expected: Int)
     fun onHdrDone(summary: String)
     fun onHdrUnavailable(message: String)
 }
@@ -74,6 +77,14 @@ class CameraController(private val context: Context, private val listener: Camer
         const val RING_SIZE = 8           // halka tamponda tutulan RAW kare
         private const val RAW_MAX_IMAGES = 11
         private const val HDR_EV_BIAS = -0.5f // HDR+ modunda hafif az pozlama (parlak bölgeler için pay)
+
+        // Gece modu
+        private const val NIGHT_ISO_MAX = 800                 // gerçek (analog) ISO sınırı; üstü dijital
+        private const val NIGHT_MAX_FRAME_NS = 200_000_000L   // elde kare başına en uzun pozlama (1/5 sn)
+        private const val NIGHT_TOTAL_NS = 3_000_000_000L     // hedef toplam çekim süresi
+        private const val NIGHT_MIN_FRAMES = 6
+        const val NIGHT_MAX_FRAMES = 15                       // kare başına ~25 MB; GPU belleği sınırı
+        private const val NIGHT_BRIGHTEN = 1.0                // önizleme otomatik pozlamasına göre çarpan (v0.5'te ayarlanacak)
     }
 
     private val manager = context.getSystemService(CameraManager::class.java)
@@ -100,6 +111,7 @@ class CameraController(private val context: Context, private val listener: Camer
     // Otomatik pozlamanın son değerleri (manuale geçerken eksik değeri bunlardan alırız)
     @Volatile private var lastIso: Int? = null
     @Volatile private var lastExposure: Long? = null
+    @Volatile private var lastFocus: Float? = null
     private var lastLivePost = 0L
 
     // Dokunarak odak
@@ -117,12 +129,13 @@ class CameraController(private val context: Context, private val listener: Camer
     // HDR+: sürekli RAW akışı ve halka tampon (yalnız kamera iş parçacığında)
     val processor = HdrProcessor(context)
     @Volatile var hdrEnabled = true
+    @Volatile var nightEnabled = false
     private var ringMode = false
     private var rawPaused = false
     private var hdrBroken = false
     private var heldByJob = 0
     private var stillRawExpected = 0
-    private var hdrJob: HdrJob? = null
+    private var activeJob: Shot? = null
     private var hdrWarned = false
     private val ring = ArrayDeque<Image>()
     private val ringResults = object : LinkedHashMap<Long, TotalCaptureResult>() {
@@ -130,6 +143,7 @@ class CameraController(private val context: Context, private val listener: Camer
     }
 
     private class ShotTag(val baseName: String, val withRaw: Boolean, val orientation: Int, val info: CameraInfo)
+    private class NightTag(val job: NightJob)
 
     // ---------------------------------------------------------------- yaşam döngüsü
 
@@ -183,8 +197,8 @@ class CameraController(private val context: Context, private val listener: Camer
     private fun closeInternal() {
         handler?.removeCallbacks(resetFocus)
         // GPU'ya kopyalama sürüyorsa bitmesini bekler, sonra görüntüleri bırakır
-        hdrJob?.releaseImages()
-        hdrJob = null
+        activeJob?.releaseImages()
+        activeJob = null
         clearRing()
         ringResults.clear()
         ringMode = false; rawPaused = false; heldByJob = 0; stillRawExpected = 0
@@ -200,7 +214,7 @@ class CameraController(private val context: Context, private val listener: Camer
         pendingRaw.clear()
         jpegNames.clear()
         tapActive = false; afRegions = null; aeRegions = null; awaitingAf = false
-        lastIso = null; lastExposure = null
+        lastIso = null; lastExposure = null; lastFocus = null
         rawInSession = false
     }
 
@@ -240,7 +254,8 @@ class CameraController(private val context: Context, private val listener: Camer
                     val ci = info ?: return
                     val rawOk = rawInSession
                     val hdrOk = hdrCapable(ci)
-                    main.post { listener.onCameraReady(ci, rawOk, hdrOk) }
+                    val nightOk = nightCapable(ci)
+                    main.post { listener.onCameraReady(ci, rawOk, hdrOk, nightOk) }
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
@@ -267,9 +282,13 @@ class CameraController(private val context: Context, private val listener: Camer
     private fun hdrCapable(ci: CameraInfo) =
         rawInSession && ci.fullOrBetter && !hdrBroken && processor.initError.let { it == null || it == "" }
 
+    /** Gece modu: art arda manuel pozlamalı RAW kareler (ISO ve enstantane elle verilebilmeli). */
+    private fun nightCapable(ci: CameraInfo) =
+        rawInSession && ci.fullOrBetter && ci.manualSensor && processor.initError.let { it == null || it == "" }
+
     /** HDR+ için RAW akışı şu an açık olmalı mı? */
     private fun wantRing(ci: CameraInfo): Boolean {
-        if (!hdrEnabled || !hdrCapable(ci) || rawPaused) return false
+        if (nightEnabled || !hdrEnabled || !hdrCapable(ci) || rawPaused) return false
         val longManual = settings.manualExposure && ci.manualSensor &&
             (settings.exposureNs ?: 0L) > MAX_PREVIEW_EXPOSURE
         return !longManual
@@ -380,6 +399,7 @@ class CameraController(private val context: Context, private val listener: Camer
                 if (iso != null) lastIso = iso
                 if (exp != null) lastExposure = exp
             }
+            if (focus != null) lastFocus = focus
             if (awaitingAf) {
                 when (result.get(CaptureResult.CONTROL_AF_STATE)) {
                     CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> {
@@ -474,6 +494,10 @@ class CameraController(private val context: Context, private val listener: Camer
         val h = handler ?: return
         h.post {
             val ci = info ?: return@post
+            if (nightEnabled && nightCapable(ci)) {
+                if (takeNight(ci)) return@post
+                main.post { listener.onHdrUnavailable("Gece çekimi başlatılamadı, tek kare çekiliyor") }
+            }
             if (ringMode && takeHdr(ci)) return@post
             if (hdrEnabled && hdrCapable(ci) && ringMode && !hdrWarned) {
                 hdrWarned = true
@@ -525,7 +549,7 @@ class CameraController(private val context: Context, private val listener: Camer
 
     /** Halka tampondaki kareleri GPU'ya verir. Kare yetmezse false (tek kareye düşülür). */
     private fun takeHdr(ci: CameraInfo): Boolean {
-        if (!processor.ready || processor.busy || hdrJob != null) return false
+        if (!processor.ready || processor.busy || activeJob != null) return false
         val frames = ring.mapNotNull { img -> ringResults[img.timestamp]?.let { RawFrame(img, it) } }.takeLast(RING_SIZE)
         if (frames.size < 2) return false
         val taken = frames.map { it.image }.toSet()
@@ -540,31 +564,162 @@ class CameraController(private val context: Context, private val listener: Camer
 
         val base = "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val job = HdrJob(frames, ci, jpegOrientation(ci), base, rawEnabled, biasStops, SystemClock.elapsedRealtime())
-        hdrJob = job
+        activeJob = job
         main.post {
             listener.onCaptureStarted(0L)
-            listener.onProcessing(frames.size)
+            listener.onProcessing(job.label, frames.size)
         }
         processor.submit(job, hdrCallback)
         return true
     }
 
-    private val hdrCallback = object : HdrCallback {
-        override fun onUploaded(job: HdrJob) {
-            handler?.post {
-                if (hdrJob !== job) return@post
-                hdrJob = null
-                heldByJob = 0
-                rawPaused = false
-                updatePreviewInternal()
-            }
+    // ---------------------------------------------------------------- Gece
+
+    /**
+     * Gece çekimi: önizlemenin otomatik pozlamasından (ISO × süre) toplam ışık hedefi çıkarılır,
+     * kare başına süre 1/5 sn'yi, ISO 800'ü aşmayacak şekilde bölünür. Eksik kalan parlaklık
+     * birleştirmeden sonra (gürültüsü azalmış görüntüde) dijital kazançla tamamlanır.
+     */
+    private fun takeNight(ci: CameraInfo): Boolean {
+        if (!processor.ready || processor.busy || activeJob != null) return false
+        val dev = device ?: return false
+        val s = session ?: return false
+        val raw = rawReader ?: return false
+        val preview = previewSurface ?: return false
+
+        val isoR = ci.isoRange
+        val expR = ci.expRange
+        val isoMin = isoR?.lower ?: 100
+        val isoMax = minOf(NIGHT_ISO_MAX, isoR?.upper ?: NIGHT_ISO_MAX).coerceAtLeast(isoMin)
+        val expMin = expR?.lower ?: 100_000L
+        val expMaxDev = expR?.upper ?: 1_000_000_000L
+
+        val iso: Int
+        val exp: Long
+        val n: Int
+        var extraGain = 1.0
+        if (settings.manualExposure) {
+            // Pro modda kullanıcının değerleri (sehpada uzun pozlama için)
+            iso = (settings.iso ?: lastIso ?: 800).coerceIn(isoMin, isoR?.upper ?: 6400)
+            exp = (settings.exposureNs ?: lastExposure ?: 100_000_000L).coerceIn(expMin, expMaxDev)
+            n = (maxOf(NIGHT_TOTAL_NS, exp * 2) / exp).toInt().coerceIn(2, NIGHT_MAX_FRAMES)
+        } else {
+            val target = (lastIso ?: 800).toDouble() * (lastExposure ?: 66_000_000L).toDouble() * NIGHT_BRIGHTEN
+            val expMax = minOf(NIGHT_MAX_FRAME_NS, expMaxDev)
+            exp = (target / isoMin).toLong().coerceIn(expMin, expMax)
+            iso = Math.round(target / exp).toInt().coerceIn(isoMin, isoMax)
+            extraGain = (target / (iso.toDouble() * exp)).coerceIn(1.0, 8.0)
+            n = (NIGHT_TOTAL_NS / exp).toInt().coerceIn(NIGHT_MIN_FRAMES, NIGHT_MAX_FRAMES)
         }
 
-        override fun onDone(job: HdrJob, output: HdrOutput?, error: Throwable?) {
+        val base = "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val frameMs = maxOf(exp / 1_000_000L, 33L)
+        val job = NightJob(ci, jpegOrientation(ci), base, rawEnabled, n, extraGain.toFloat(),
+            timeoutMs = n * frameMs + 6000L, startMs = SystemClock.elapsedRealtime())
+
+        try {
+            val reqs = (0 until n).map {
+                val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                b.addTarget(preview)
+                b.addTarget(raw.surface)
+                b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+                b.set(CaptureRequest.SENSOR_FRAME_DURATION, exp)
+                // Odağı kilitle: kareler arasında odak kaymasın
+                val focus = settings.focusDiopters ?: lastFocus
+                if (ci.afAvailable && focus != null) {
+                    b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+                } else if (!ci.afAvailable) {
+                    b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                }
+                b.set(CaptureRequest.CONTROL_AWB_MODE, settings.awbMode)
+                b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                if (ci.ois) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                if (ci.shadingMap) b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                b.setTag(NightTag(job))
+                b.build()
+            }
+            // Halka tampon kapalı (gece modunda istenmez); kalan kareleri bırak
+            rawPaused = true
+            clearRing()
+            stillRawExpected += n
+            activeJob = job
+            processor.submit(job, hdrCallback)
+            s.stopRepeating()
+            s.captureBurst(reqs, nightCallback, handler)
+        } catch (e: Exception) {
+            Log.e(TAG, "takeNight", e)
+            stillRawExpected = 0
+            job.captureEnded = true
+            job.releaseImages()
+            rawPaused = false
+            updatePreviewInternal()
+            // İşlemci kare beklerken iptali görür ve hata verir; activeJob onUploaded'da temizlenir
+            return activeJob === job
+        }
+        val totalMs = n * frameMs
+        main.post {
+            listener.onCaptureStarted(0L)
+            listener.onNightStarted(n, exp, iso, totalMs)
+        }
+        return true
+    }
+
+    private val nightCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            pendingResults[ts] = result
+            tryPairRaw(ts)
+        }
+
+        override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            Log.w(TAG, "gece karesi alınamadı, neden ${failure.reason}")
+            (request.tag as? NightTag)?.job?.failed?.incrementAndGet()
+            if (stillRawExpected > 0) stillRawExpected--
+        }
+
+        override fun onCaptureSequenceCompleted(s: CameraCaptureSession, sequenceId: Int, frameNumber: Long) = endBurst()
+        override fun onCaptureSequenceAborted(s: CameraCaptureSession, sequenceId: Int) = endBurst()
+    }
+
+    private fun endBurst() {
+        (activeJob as? NightJob)?.captureEnded = true
+        updatePreviewInternal()
+    }
+
+    // ---------------------------------------------------------------- birleştirme sonucu
+
+    private val hdrCallback = object : HdrCallback {
+        override fun onUploaded(job: Shot) {
+            handler?.post {
+                if (activeJob !== job) return@post
+                activeJob = null
+                heldByJob = 0
+                rawPaused = false
+                if (job is NightJob) {
+                    // Eşleşmeden kalan kareleri ve sonuçları temizle
+                    stillRawExpected = 0
+                    pendingRaw.values.forEach { try { it.close() } catch (_: Exception) {} }
+                    pendingRaw.clear()
+                    pendingResults.clear()
+                }
+                updatePreviewInternal()
+            }
+            if (job is NightJob) main.post { listener.onProcessing(job.label, job.expected - job.failed.get()) }
+        }
+
+        override fun onFrame(job: Shot, received: Int, expected: Int) {
+            main.post { listener.onNightProgress(received, expected) }
+        }
+
+        override fun onDone(job: Shot, output: HdrOutput?, error: Throwable?) {
             saver.execute {
                 if (output == null) {
                     val log = PhotoSaver.saveText(context.contentResolver, "hata_${job.baseName}.txt", errorReport(job, error))
-                    val msg = "HDR+ hatası: ${error?.message ?: "bilinmiyor"}" +
+                    val msg = "${job.label} hatası: ${error?.message ?: "bilinmiyor"}" +
                         if (log != null) " (ayrıntı: İndirilenler/IbnulHeysem)" else ""
                     main.post { listener.onPhotoSaved(null, msg) }
                     return@execute
@@ -583,7 +738,7 @@ class CameraController(private val context: Context, private val listener: Camer
                     output.bitmap.recycle()
                 }
                 val secs = (SystemClock.elapsedRealtime() - job.startMs) / 1000.0
-                val summary = String.format(Locale("tr"), "HDR+ %d kare · %.1f sn", output.frameCount, secs)
+                val summary = String.format(Locale("tr"), "%s %d kare · %.1f sn", job.label, output.frameCount, secs)
                 main.post {
                     listener.onPhotoSaved(uri, err)
                     if (uri != null) listener.onHdrDone(summary)
@@ -591,7 +746,7 @@ class CameraController(private val context: Context, private val listener: Camer
                 output.dng?.let { buf ->
                     var ok = false
                     try {
-                        DngCreator(job.info.chars, job.frames.last().result).use { dng ->
+                        DngCreator(job.info.chars, job.refResult ?: return@let).use { dng ->
                             dng.setOrientation(exifOrientation(job.rotation))
                             PhotoSaver.save(context.contentResolver, "${job.baseName}.dng", "image/x-adobe-dng") {
                                 dng.writeByteBuffer(it, android.util.Size(output.rawWidth, output.rawHeight), buf, 0)
@@ -607,14 +762,14 @@ class CameraController(private val context: Context, private val listener: Camer
         }
     }
 
-    private fun writeExif(uri: Uri, job: HdrJob) {
-        val r = job.frames.last().result
+    private fun writeExif(uri: Uri, job: Shot) {
+        val r = job.refResult ?: return
         context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
             val ex = ExifInterface(pfd.fileDescriptor)
             val now = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
             ex.setAttribute(ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER)
             ex.setAttribute(ExifInterface.TAG_MODEL, android.os.Build.MODEL)
-            ex.setAttribute(ExifInterface.TAG_SOFTWARE, "IbnulHeysem HDR+ ${job.frames.size} frames")
+            ex.setAttribute(ExifInterface.TAG_SOFTWARE, "IbnulHeysem ${job.label} ${job.mergedCount} frames")
             ex.setAttribute(ExifInterface.TAG_DATETIME, now)
             ex.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
             ex.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
@@ -626,14 +781,19 @@ class CameraController(private val context: Context, private val listener: Camer
         }
     }
 
-    private fun errorReport(job: HdrJob, error: Throwable?): String {
+    private fun errorReport(job: Shot, error: Throwable?): String {
         val sw = java.io.StringWriter()
         error?.printStackTrace(java.io.PrintWriter(sw))
-        val r = job.frames.last().result
+        val r = job.refResult ?: (job as? HdrJob)?.frames?.lastOrNull()?.result
+        val count = when (job) {
+            is HdrJob -> "${job.frames.size} kare"
+            is NightJob -> "${job.expected} kare istendi, ${job.failed.get()} kare alınamadı"
+            else -> ""
+        }
         return buildString {
-            appendLine("İbnü'l Heysem HDR+ hata raporu")
-            appendLine("Kamera ${job.info.id}, ${job.frames.size} kare, döndürme ${job.rotation}")
-            appendLine("ISO ${r.get(CaptureResult.SENSOR_SENSITIVITY)}, pozlama ${r.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns")
+            appendLine("İbnü'l Heysem ${job.label} hata raporu")
+            appendLine("Kamera ${job.info.id}, $count, döndürme ${job.rotation}")
+            if (r != null) appendLine("ISO ${r.get(CaptureResult.SENSOR_SENSITIVITY)}, pozlama ${r.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns")
             appendLine("GPU: ${processor.initError}")
             appendLine()
             append(sw.toString())
@@ -708,6 +868,10 @@ class CameraController(private val context: Context, private val listener: Camer
         pendingResults.remove(ts)
         pendingRaw.remove(ts)
         if (stillRawExpected > 0) stillRawExpected--
+        (result.request.tag as? NightTag)?.let { nt ->
+            if (activeJob === nt.job && !nt.job.isCancelled) nt.job.queue.offer(RawFrame(image, result)) else image.close()
+            return
+        }
         val tag = result.request.tag as? ShotTag
         if (tag == null) { image.close(); return }
         saver.execute {

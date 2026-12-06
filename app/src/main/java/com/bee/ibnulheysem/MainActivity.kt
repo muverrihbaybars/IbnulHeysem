@@ -64,6 +64,7 @@ class MainActivity : Activity(), CameraListener {
     private lateinit var txtStatus: TextView
     private lateinit var btnRaw: TextView
     private lateinit var btnHdr: TextView
+    private lateinit var btnNight: TextView
     private lateinit var btnPro: TextView
     private lateinit var lensRow: LinearLayout
     private lateinit var lensWide: TextView
@@ -120,6 +121,7 @@ class MainActivity : Activity(), CameraListener {
         txtStatus = findViewById(R.id.txtStatus)
         btnRaw = findViewById(R.id.btnRaw)
         btnHdr = findViewById(R.id.btnHdr)
+        btnNight = findViewById(R.id.btnNight)
         btnPro = findViewById(R.id.btnPro)
         lensRow = findViewById(R.id.lensRow)
         lensWide = findViewById(R.id.lensWide)
@@ -148,6 +150,7 @@ class MainActivity : Activity(), CameraListener {
         controller = CameraController(this, this)
         controller.rawEnabled = prefs.getBoolean("raw", false)
         controller.hdrEnabled = prefs.getBoolean("hdr", true)
+        controller.nightEnabled = prefs.getBoolean("night", false)
         backId = prefs.getString("lens", ID_MAIN) ?: ID_MAIN
 
         lensWide.isEnabled = controller.isAvailable(ID_WIDE)
@@ -184,6 +187,16 @@ class MainActivity : Activity(), CameraListener {
             toast(if (controller.hdrEnabled) "HDR+ açık: çok kareli birleştirme" else "HDR+ kapalı: tek kare")
         }
         btnHdr.isSelected = controller.hdrEnabled
+
+        btnNight.setOnClickListener {
+            if (busy) return@setOnClickListener
+            controller.nightEnabled = !controller.nightEnabled
+            btnNight.isSelected = controller.nightEnabled
+            prefs.edit().putBoolean("night", controller.nightEnabled).apply()
+            controller.updatePreview()
+            toast(if (controller.nightEnabled) "Gece modu: çok kareli uzun çekim, telefonu sabit tutun" else "Gece modu kapalı")
+        }
+        btnNight.isSelected = controller.nightEnabled
 
         btnPro.setOnClickListener {
             val show = proPanel.visibility != View.VISIBLE
@@ -328,7 +341,9 @@ class MainActivity : Activity(), CameraListener {
 
     // ------------------------------------------------------------------ CameraListener
 
-    override fun onCameraReady(info: CameraInfo, rawActive: Boolean, hdrCapable: Boolean) {
+    override fun onCameraReady(info: CameraInfo, rawActive: Boolean, hdrCapable: Boolean, nightCapable: Boolean) {
+        btnNight.isEnabled = nightCapable
+        btnNight.isSelected = controller.nightEnabled && nightCapable
         btnRaw.isEnabled = rawActive
         btnRaw.isSelected = controller.rawEnabled && rawActive
         btnHdr.isEnabled = hdrCapable
@@ -390,8 +405,16 @@ class MainActivity : Activity(), CameraListener {
         if (!ok) toast("DNG kaydedilemedi")
     }
 
-    override fun onProcessing(frames: Int) {
-        showStatus("HDR+ işleniyor · $frames kare")
+    override fun onProcessing(label: String, frames: Int) {
+        showStatus("$label işleniyor · $frames kare")
+    }
+
+    override fun onNightStarted(frames: Int, exposureNs: Long, iso: Int, totalMs: Long) {
+        showStatus("Gece · $frames × ${formatShutter(exposureNs / 1e9)} · ISO $iso · telefonu sabit tutun")
+    }
+
+    override fun onNightProgress(received: Int, expected: Int) {
+        showStatus("Gece · $received/$expected kare · telefonu sabit tutun")
     }
 
     private val hideSummary = Runnable { hideStatus() }

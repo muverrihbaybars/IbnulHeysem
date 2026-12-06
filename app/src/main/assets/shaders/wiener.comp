@@ -1,0 +1,142 @@
+// Gece modu: frekans alanında Wiener birleştirme (HDR+ / IPOL 2021 yöntemi).
+// Her çalışma grubu bir 16x16 karo; karolar 8 piksel kayarak üst üste biner ve
+// yükseltilmiş kosinüs penceresiyle toplanır (iki yönde pencereler toplamı 1).
+// Aynı geçişte üst üste binen karo olmasın diye karolar 4 geçişte (tek/çift) işlenir.
+// Dört Bayer kanalı vec4 içinde birlikte işlenir.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };       // alternatif kare
+layout(std430, binding = 1) readonly buffer RawRef { uint rawRef[]; }; // referans kare
+layout(std430, binding = 2) readonly buffer Align { ivec2 align[]; };
+layout(std430, binding = 3) buffer Acc { vec4 acc[]; };
+uniform ivec2 uSize;        // gri (çeyrek) boyut
+uniform int uStride;        // alternatif karenin satır adımı (16 bit birimi)
+uniform int uStrideRef;
+uniform vec4 uBlack;
+uniform vec4 uBlackRef;
+uniform float uInvRange;
+uniform float uInvRangeRef;
+uniform float uExpScale;    // alternatifin pozlamasını referansa eşitler
+uniform ivec2 uTiles;       // hizalama karo sayısı (en ince katman)
+uniform int uTile;          // hizalama karo kenarı
+uniform ivec2 uParity;      // bu geçişin karo paritesi
+uniform vec2 uNoise;        // varyans = S*x + O (normalleştirilmiş sinyal)
+uniform float uK;           // Wiener gücü (büyük: daha çok gürültü azaltma, daha çok hayalet riski)
+uniform int uRefOnly;       // 1: yalnız referansı pencereleyip ekle
+
+shared vec4 zRe[256];
+shared vec4 zIm[256];
+shared vec4 yRe[256];
+shared vec4 yIm[256];
+shared vec4 sMean;
+
+const float PI = 3.14159265358979;
+
+vec4 rawAt(int x, int y) {
+    int i0 = y * uStride + x;
+    int i1 = (y + 1) * uStride + x;
+    uint a = raw[i0 >> 1], b = raw[(i0 + 1) >> 1], c = raw[i1 >> 1], d = raw[(i1 + 1) >> 1];
+    return vec4(rawPx(i0, a), rawPx(i0 + 1, b), rawPx(i1, c), rawPx(i1 + 1, d));
+}
+
+vec4 refAt(int x, int y) {
+    int i0 = y * uStrideRef + x;
+    int i1 = (y + 1) * uStrideRef + x;
+    uint a = rawRef[i0 >> 1], b = rawRef[(i0 + 1) >> 1], c = rawRef[i1 >> 1], d = rawRef[(i1 + 1) >> 1];
+    return vec4(rawPx(i0, a), rawPx(i0 + 1, b), rawPx(i1, c), rawPx(i1 + 1, d));
+}
+
+float win(int k) { return 0.5 - 0.5 * cos(2.0 * PI * (float(k) + 0.5) / 16.0); }
+
+void main() {
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    int li = l.y * 16 + l.x;
+    ivec2 mt = ivec2(gl_WorkGroupID.xy) * 2 + uParity;   // karo indeksi
+    ivec2 origin = mt * 8 - 8;
+    ivec2 p = origin + l;
+    ivec2 maxP = uSize - 1;
+    ivec2 pc = clamp(p, ivec2(0), maxP);
+
+    vec4 r = (refAt(pc.x * 2, pc.y * 2) - uBlackRef) * uInvRangeRef;
+    // Referans geçişinde alternatif = referans (fark sıfır, çıktı referansın kendisi).
+    // barrier() koşullu blokta kullanılamadığı için iki durum aynı yoldan geçer.
+    vec4 a = r;
+    if (uRefOnly == 0) {
+        ivec2 at = clamp((origin + 8) / uTile, ivec2(0), uTiles - 1);
+        ivec2 q = clamp(pc + align[at.y * uTiles.x + at.x], ivec2(0), maxP);
+        a = (rawAt(q.x * 2, q.y * 2) - uBlack) * (uInvRange * uExpScale);
+    }
+
+    // İki gerçek sinyal tek karmaşık DFT'de: z = r + i·a
+    zRe[li] = r; zIm[li] = a;
+    barrier();
+
+    // Satır DFT'si: Y[y][u] = Σx z[y][x] e^{-iθux}
+    int u = l.x, y = l.y;
+    vec4 sr = vec4(0.0), si = vec4(0.0);
+    for (int x = 0; x < 16; x++) {
+        float th = -2.0 * PI * float((u * x) & 15) / 16.0;
+        float c = cos(th), s = sin(th);
+        vec4 vr = zRe[y * 16 + x], vi = zIm[y * 16 + x];
+        sr += vr * c - vi * s;
+        si += vr * s + vi * c;
+    }
+    yRe[li] = sr; yIm[li] = si;
+    barrier();
+
+    // Sütun DFT'si: Z[v][u] = Σy Y[y][u] e^{-iθvy}
+    int v = l.y;
+    sr = vec4(0.0); si = vec4(0.0);
+    for (int yy = 0; yy < 16; yy++) {
+        float th = -2.0 * PI * float((v * yy) & 15) / 16.0;
+        float c = cos(th), s = sin(th);
+        vec4 vr = yRe[yy * 16 + u], vi = yIm[yy * 16 + u];
+        sr += vr * c - vi * s;
+        si += vr * s + vi * c;
+    }
+    zRe[li] = sr; zIm[li] = si;
+    barrier();
+
+    // Ayır: R[k] = (Z[k] + conj(Z[-k]))/2,  A[k] = (Z[k] - conj(Z[-k]))/(2i)
+    int nk = ((16 - v) & 15) * 16 + ((16 - u) & 15);
+    vec4 zr = zRe[li], zi = zIm[li], nr = zRe[nk], ni = zIm[nk];
+    vec4 Rr = 0.5 * (zr + nr), Ri = 0.5 * (zi - ni);
+    vec4 Ar = 0.5 * (zi + ni), Ai = -0.5 * (zr - nr);
+
+    if (li == 0) sMean = max(Rr / 256.0, vec4(0.0));  // DC = karo ortalaması
+    barrier();
+
+    // Wiener: fark gürültüden büyükse referansa yaklaş
+    vec4 sigma2 = uNoise.x * sMean + uNoise.y;
+    vec4 Dr = Rr - Ar, Di = Ri - Ai;
+    vec4 d2 = Dr * Dr + Di * Di;
+    vec4 w = d2 / (d2 + uK * 512.0 * sigma2 + 1.0e-20);
+    vec4 Mr = Ar + w * Dr, Mi = Ai + w * Di;
+
+    // Ters DFT: önce sütun, sonra satır
+    yRe[li] = Mr; yIm[li] = Mi;
+    barrier();
+    // sütun: T[y][u] = Σv M[v][u] e^{+iθvy}
+    int yo = l.y;
+    sr = vec4(0.0); si = vec4(0.0);
+    for (int vv = 0; vv < 16; vv++) {
+        float th = 2.0 * PI * float((vv * yo) & 15) / 16.0;
+        float c = cos(th), s = sin(th);
+        vec4 vr = yRe[vv * 16 + u], vi = yIm[vv * 16 + u];
+        sr += vr * c - vi * s;
+        si += vr * s + vi * c;
+    }
+    zRe[li] = sr; zIm[li] = si;
+    barrier();
+    // satır: o[y][x] = Σu T[y][u] e^{+iθux} (yalnız gerçek kısım)
+    int xo = l.x;
+    sr = vec4(0.0);
+    for (int uu = 0; uu < 16; uu++) {
+        float th = 2.0 * PI * float((uu * xo) & 15) / 16.0;
+        sr += zRe[yo * 16 + uu] * cos(th) - zIm[yo * 16 + uu] * sin(th);
+    }
+    vec4 outV = sr / 256.0;
+
+    if (p.x < 0 || p.y < 0 || p.x > maxP.x || p.y > maxP.y) return;
+    int i = p.y * uSize.x + p.x;
+    acc[i] += win(l.x) * win(l.y) * outV;
+}
