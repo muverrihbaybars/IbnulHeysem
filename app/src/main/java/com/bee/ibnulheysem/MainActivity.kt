@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraMetadata
-import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
@@ -79,7 +78,6 @@ class MainActivity : Activity(), CameraListener {
     private lateinit var thumb: ImageView
 
     private lateinit var orientationListener: OrientationEventListener
-    private val sound = MediaActionSound()
 
     private var backId = ID_MAIN
     private var useFront = false
@@ -252,7 +250,6 @@ class MainActivity : Activity(), CameraListener {
                 controller.deviceOrientation = orientation
             }
         }
-        sound.load(MediaActionSound.SHUTTER_CLICK)
         updateLensUi()
     }
 
@@ -278,7 +275,6 @@ class MainActivity : Activity(), CameraListener {
 
     override fun onDestroy() {
         controller.release()
-        sound.release()
         super.onDestroy()
     }
 
@@ -382,7 +378,6 @@ class MainActivity : Activity(), CameraListener {
     override fun onFocusResult(success: Boolean) = focusRing.result(success)
 
     override fun onCaptureStarted(exposureNs: Long) {
-        sound.play(MediaActionSound.SHUTTER_CLICK)
         flash.animate().cancel()
         flash.alpha = 0.8f
         flash.animate().alpha(0f).setDuration(220).start()
