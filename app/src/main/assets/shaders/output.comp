@@ -1,0 +1,26 @@
+// Keskinleştirme (bulanıklık maskesi) ve döndürme; RGBA8 olarak SSBO'ya yazar.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(rgba8, binding = 0) readonly uniform highp image2D src;
+layout(std430, binding = 5) writeonly buffer Out { uint outPix[]; };
+uniform ivec2 uSrcSize;
+uniform ivec2 uOutSize;
+uniform int uRot;       // saat yönünde 0/90/180/270
+uniform float uSharp;
+
+vec3 L(ivec2 s) { return imageLoad(src, clamp(s, ivec2(0), uSrcSize - 1)).rgb; }
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= uOutSize.x || o.y >= uOutSize.y) return;
+    ivec2 s;
+    if (uRot == 90) s = ivec2(o.y, uSrcSize.y - 1 - o.x);
+    else if (uRot == 180) s = ivec2(uSrcSize.x - 1 - o.x, uSrcSize.y - 1 - o.y);
+    else if (uRot == 270) s = ivec2(uSrcSize.x - 1 - o.y, o.x);
+    else s = o;
+    vec3 c = L(s);
+    vec3 blur = (4.0 * c
+        + 2.0 * (L(s + ivec2(1, 0)) + L(s - ivec2(1, 0)) + L(s + ivec2(0, 1)) + L(s - ivec2(0, 1)))
+        + L(s + ivec2(1, 1)) + L(s + ivec2(-1, 1)) + L(s + ivec2(1, -1)) + L(s + ivec2(-1, -1))) / 16.0;
+    vec3 v = clamp(c + uSharp * (c - blur), 0.0, 1.0);
+    outPix[o.y * uOutSize.x + o.x] = packUnorm4x8(vec4(v, 1.0));
+}

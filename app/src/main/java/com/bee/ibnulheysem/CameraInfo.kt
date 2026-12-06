@@ -58,6 +58,14 @@ class CameraInfo(val id: String, val chars: CameraCharacteristics) {
         ?.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON) == true
 
     val aperture: Float? = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
+    val focalLength: Float? = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+
+    private val hwLevel: Int = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+        ?: CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+
+    /** Sürekli RAW akışı için FULL veya LEVEL_3 gerekir (LIMITED makro kamerada güvenilmez). */
+    val fullOrBetter: Boolean = hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
+        hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3
 
     private val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         ?: throw IllegalStateException("Kamera $id akış yapılandırması vermiyor")

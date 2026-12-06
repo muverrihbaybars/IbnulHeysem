@@ -1,0 +1,26 @@
+// Normalleştirme, lens gölgeleme düzeltmesi ve beyaz denge (yerinde).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform highp sampler2D shading; // r,g,b,a = R, G_çift, G_tek, B
+layout(std430, binding = 3) buffer Acc { vec4 acc[]; };
+layout(std430, binding = 4) readonly buffer Wsum { float wsum[]; };
+uniform ivec2 uSize;    // gri boyut
+uniform ivec4 uCfa;     // 2x2 konumdaki rengin sırası (0 R, 1 G_çift, 2 G_tek, 3 B)
+uniform vec4 uWb;       // renk sırasıyla beyaz denge kazancı
+uniform vec2 uMapSize;  // gölgeleme haritası boyutu
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    int i = p.y * uSize.x + p.x;
+    vec4 v = max(acc[i] / max(wsum[i], 1.0e-6), vec4(0.0));
+    vec2 uv = ((vec2(p) + 0.5) / vec2(uSize) * (uMapSize - 1.0) + 0.5) / uMapSize;
+    vec4 sh = texture(shading, uv);
+    vec4 gain;
+    for (int k = 0; k < 4; k++) gain[k] = sh[uCfa[k]] * uWb[uCfa[k]];
+    vec4 o = v * gain;
+    // Yanmış bölgeler pembe olmasın: kırpılmaya yakın piksellerde kanalları en düşük kırpma düzeyine çek
+    float clip = min(min(gain.x, gain.y), min(gain.z, gain.w));
+    float m = max(max(v.x, v.y), max(v.z, v.w));
+    o = mix(o, min(o, vec4(clip)), smoothstep(0.85, 0.98, m));
+    acc[i] = o;
+}

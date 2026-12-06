@@ -54,13 +54,16 @@ class ManualSettings {
 
 /** Bütün çağrılar ana iş parçacığında gelir. */
 interface CameraListener {
-    fun onCameraReady(info: CameraInfo, rawActive: Boolean)
+    fun onCameraReady(info: CameraInfo, rawActive: Boolean, hdrCapable: Boolean)
     fun onCameraError(message: String)
     fun onLiveValues(iso: Int?, exposureNs: Long?, focusDiopters: Float?)
     fun onFocusResult(success: Boolean)
     fun onCaptureStarted(exposureNs: Long)
     fun onPhotoSaved(uri: Uri?, error: String?)
     fun onRawSaved(ok: Boolean)
+    fun onProcessing(frames: Int)
+    fun onHdrDone(summary: String)
+    fun onHdrUnavailable(message: String)
 }
 
 class CameraController(private val context: Context, private val listener: CameraListener) {
@@ -68,6 +71,9 @@ class CameraController(private val context: Context, private val listener: Camer
     companion object {
         private const val TAG = "IbnulHeysem"
         private const val MAX_PREVIEW_EXPOSURE = 100_000_000L // 1/10 s; daha uzunu önizlemeyi dondurur
+        const val RING_SIZE = 8           // halka tamponda tutulan RAW kare
+        private const val RAW_MAX_IMAGES = 11
+        private const val HDR_EV_BIAS = -0.5f // HDR+ modunda hafif az pozlama (parlak bölgeler için pay)
     }
 
     private val manager = context.getSystemService(CameraManager::class.java)
@@ -108,6 +114,21 @@ class CameraController(private val context: Context, private val listener: Camer
     private val pendingRaw = ConcurrentHashMap<Long, Image>()
     private val jpegNames = ConcurrentLinkedQueue<String>()
 
+    // HDR+: sürekli RAW akışı ve halka tampon (yalnız kamera iş parçacığında)
+    val processor = HdrProcessor(context)
+    @Volatile var hdrEnabled = true
+    private var ringMode = false
+    private var rawPaused = false
+    private var hdrBroken = false
+    private var heldByJob = 0
+    private var stillRawExpected = 0
+    private var hdrJob: HdrJob? = null
+    private var hdrWarned = false
+    private val ring = ArrayDeque<Image>()
+    private val ringResults = object : LinkedHashMap<Long, TotalCaptureResult>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, TotalCaptureResult>?) = size > 40
+    }
+
     private class ShotTag(val baseName: String, val withRaw: Boolean, val orientation: Int, val info: CameraInfo)
 
     // ---------------------------------------------------------------- yaşam döngüsü
@@ -117,6 +138,11 @@ class CameraController(private val context: Context, private val listener: Camer
         val t = HandlerThread("kamera").also { it.start() }
         thread = t
         handler = Handler(t.looper)
+    }
+
+    fun release() {
+        stop()
+        processor.release()
     }
 
     fun stop() {
@@ -132,6 +158,8 @@ class CameraController(private val context: Context, private val listener: Camer
         val h = handler ?: return
         h.post {
             closeInternal()
+            hdrBroken = false
+            hdrWarned = false
             try {
                 val ci = CameraInfo(cameraId, manager.getCameraCharacteristics(cameraId))
                 info = ci
@@ -140,7 +168,7 @@ class CameraController(private val context: Context, private val listener: Camer
                 jpegReader = ImageReader.newInstance(ci.jpegSize.width, ci.jpegSize.height, ImageFormat.JPEG, 4)
                     .apply { setOnImageAvailableListener({ onJpeg(it) }, h) }
                 rawReader = ci.rawSize?.let { s ->
-                    ImageReader.newInstance(s.width, s.height, ImageFormat.RAW_SENSOR, 4)
+                    ImageReader.newInstance(s.width, s.height, ImageFormat.RAW_SENSOR, RAW_MAX_IMAGES)
                         .apply { setOnImageAvailableListener({ onRaw(it) }, h) }
                 }
                 manager.openCamera(cameraId, deviceCallback, h)
@@ -154,6 +182,12 @@ class CameraController(private val context: Context, private val listener: Camer
 
     private fun closeInternal() {
         handler?.removeCallbacks(resetFocus)
+        // GPU'ya kopyalama sürüyorsa bitmesini bekler, sonra görüntüleri bırakır
+        hdrJob?.releaseImages()
+        hdrJob = null
+        clearRing()
+        ringResults.clear()
+        ringMode = false; rawPaused = false; heldByJob = 0; stillRawExpected = 0
         try { session?.close() } catch (_: Exception) {}
         session = null
         try { device?.close() } catch (_: Exception) {}
@@ -205,7 +239,8 @@ class CameraController(private val context: Context, private val listener: Camer
                     updatePreviewInternal()
                     val ci = info ?: return
                     val rawOk = rawInSession
-                    main.post { listener.onCameraReady(ci, rawOk) }
+                    val hdrOk = hdrCapable(ci)
+                    main.post { listener.onCameraReady(ci, rawOk, hdrOk) }
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
@@ -229,18 +264,62 @@ class CameraController(private val context: Context, private val listener: Camer
         handler?.post { updatePreviewInternal() }
     }
 
+    private fun hdrCapable(ci: CameraInfo) =
+        rawInSession && ci.fullOrBetter && !hdrBroken && processor.initError.let { it == null || it == "" }
+
+    /** HDR+ için RAW akışı şu an açık olmalı mı? */
+    private fun wantRing(ci: CameraInfo): Boolean {
+        if (!hdrEnabled || !hdrCapable(ci) || rawPaused) return false
+        val longManual = settings.manualExposure && ci.manualSensor &&
+            (settings.exposureNs ?: 0L) > MAX_PREVIEW_EXPOSURE
+        return !longManual
+    }
+
     private fun updatePreviewInternal() {
         val dev = device ?: return
         val s = session ?: return
         val preview = previewSurface ?: return
+        val ci = info ?: return
+        val raw = rawReader
+        val withRing = raw != null && wantRing(ci)
         try {
             val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(preview)
+            if (withRing) {
+                b.addTarget(raw!!.surface)
+                if (ci.shadingMap) {
+                    b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                }
+            }
+            ringMode = withRing
+            if (!withRing && !rawPaused) clearRing()
             applySettings(b, forPreview = true)
             s.setRepeatingRequest(b.build(), previewCallback, handler)
         } catch (e: Exception) {
             Log.e(TAG, "updatePreview", e)
+            if (withRing) {
+                // Bu kamera RAW akışını kaldıramıyor: HDR+ kapalı, normal önizleme
+                hdrBroken = true
+                ringMode = false
+                clearRing()
+                main.post { listener.onHdrUnavailable("Bu lenste sürekli RAW akışı açılamadı, HDR+ kapalı") }
+                updatePreviewInternal()
+            }
         }
+    }
+
+    private fun clearRing() {
+        while (ring.isNotEmpty()) try { ring.removeFirst().close() } catch (_: Exception) {}
+    }
+
+    /** Kullanıcının EV'sine eklenen HDR+ sapması (adım cinsinden). */
+    private fun hdrBiasIndex(ci: CameraInfo): Int {
+        if (!ringMode && !rawPaused) return 0
+        if (settings.manualExposure && ci.manualSensor) return 0
+        val step = ci.evStep.toFloat()
+        if (step <= 0f) return 0
+        val total = (settings.evIndex + Math.round(HDR_EV_BIAS / step)).coerceIn(ci.evRange.lower, ci.evRange.upper)
+        return total - settings.evIndex
     }
 
     private fun applySettings(b: CaptureRequest.Builder, forPreview: Boolean) {
@@ -274,7 +353,7 @@ class CameraController(private val context: Context, private val listener: Camer
             b.set(CaptureRequest.SENSOR_FRAME_DURATION, exp)
         } else {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, settings.evIndex)
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, settings.evIndex + hdrBiasIndex(ci))
             if (tapActive) aeRegions?.let { b.set(CaptureRequest.CONTROL_AE_REGIONS, it) }
         }
 
@@ -293,6 +372,7 @@ class CameraController(private val context: Context, private val listener: Camer
 
     private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (ringMode) result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { ringResults[it] = result }
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
             val focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
@@ -394,11 +474,25 @@ class CameraController(private val context: Context, private val listener: Camer
         val h = handler ?: return
         h.post {
             val ci = info ?: return@post
-            val dev = device ?: return@post
-            val s = session ?: return@post
-            val jpeg = jpegReader ?: return@post
+            if (ringMode && takeHdr(ci)) return@post
+            if (hdrEnabled && hdrCapable(ci) && ringMode && !hdrWarned) {
+                hdrWarned = true
+                val why = processor.initError?.takeIf { it.isNotEmpty() } ?: "yeterli kare yok"
+                main.post { listener.onHdrUnavailable("HDR+ bu çekimde kullanılamadı ($why), tek kare çekiliyor") }
+            }
+            takeSingle(ci)
+        }
+    }
+
+    private fun takeSingle(ci: CameraInfo) {
+        val h = handler ?: return
+        run {
+            val dev = device ?: return
+            val s = session ?: return
+            val jpeg = jpegReader ?: return
             try {
-                val withRaw = rawEnabled && rawInSession && rawReader != null
+                // RAW akışı açıkken tek karede DNG istemeyiz (halka tamponla karışır)
+                val withRaw = rawEnabled && rawInSession && rawReader != null && !ringMode && !rawPaused
                 val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                 b.addTarget(jpeg.surface)
                 if (withRaw) {
@@ -414,6 +508,7 @@ class CameraController(private val context: Context, private val listener: Camer
                 val base = "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
                 b.setTag(ShotTag(base, withRaw, orientation, ci))
                 jpegNames.add(base)
+                if (withRaw) stillRawExpected++
 
                 val exp = if (settings.manualExposure) (settings.exposureNs ?: lastExposure ?: 0L) else (lastExposure ?: 0L)
                 main.post { listener.onCaptureStarted(exp) }
@@ -423,6 +518,125 @@ class CameraController(private val context: Context, private val listener: Camer
                 jpegNames.poll()
                 main.post { listener.onPhotoSaved(null, "Çekim başlatılamadı: ${e.message}") }
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- HDR+
+
+    /** Halka tampondaki kareleri GPU'ya verir. Kare yetmezse false (tek kareye düşülür). */
+    private fun takeHdr(ci: CameraInfo): Boolean {
+        if (!processor.ready || processor.busy || hdrJob != null) return false
+        val frames = ring.mapNotNull { img -> ringResults[img.timestamp]?.let { RawFrame(img, it) } }.takeLast(RING_SIZE)
+        if (frames.size < 2) return false
+        val taken = frames.map { it.image }.toSet()
+        ring.filter { it !in taken }.forEach { try { it.close() } catch (_: Exception) {} }
+        ring.clear()
+        heldByJob = frames.size
+
+        val biasStops = hdrBiasIndex(ci) * ci.evStep.toFloat()
+        // Kopyalama bitene kadar RAW akışını durdur (önizleme sürer)
+        rawPaused = true
+        updatePreviewInternal()
+
+        val base = "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val job = HdrJob(frames, ci, jpegOrientation(ci), base, rawEnabled, biasStops, SystemClock.elapsedRealtime())
+        hdrJob = job
+        main.post {
+            listener.onCaptureStarted(0L)
+            listener.onProcessing(frames.size)
+        }
+        processor.submit(job, hdrCallback)
+        return true
+    }
+
+    private val hdrCallback = object : HdrCallback {
+        override fun onUploaded(job: HdrJob) {
+            handler?.post {
+                if (hdrJob !== job) return@post
+                hdrJob = null
+                heldByJob = 0
+                rawPaused = false
+                updatePreviewInternal()
+            }
+        }
+
+        override fun onDone(job: HdrJob, output: HdrOutput?, error: Throwable?) {
+            saver.execute {
+                if (output == null) {
+                    val log = PhotoSaver.saveText(context.contentResolver, "hata_${job.baseName}.txt", errorReport(job, error))
+                    val msg = "HDR+ hatası: ${error?.message ?: "bilinmiyor"}" +
+                        if (log != null) " (ayrıntı: İndirilenler/IbnulHeysem)" else ""
+                    main.post { listener.onPhotoSaved(null, msg) }
+                    return@execute
+                }
+                var uri: Uri? = null
+                var err: String? = null
+                try {
+                    uri = PhotoSaver.save(context.contentResolver, "${job.baseName}.jpg", "image/jpeg",
+                        after = { writeExif(it, job) }) { out ->
+                        output.bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, out)
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "save hdr jpeg", e)
+                    err = "JPEG kaydedilemedi: ${e.message}"
+                } finally {
+                    output.bitmap.recycle()
+                }
+                val secs = (SystemClock.elapsedRealtime() - job.startMs) / 1000.0
+                val summary = String.format(Locale("tr"), "HDR+ %d kare · %.1f sn", output.frameCount, secs)
+                main.post {
+                    listener.onPhotoSaved(uri, err)
+                    if (uri != null) listener.onHdrDone(summary)
+                }
+                output.dng?.let { buf ->
+                    var ok = false
+                    try {
+                        DngCreator(job.info.chars, job.frames.last().result).use { dng ->
+                            dng.setOrientation(exifOrientation(job.rotation))
+                            PhotoSaver.save(context.contentResolver, "${job.baseName}.dng", "image/x-adobe-dng") {
+                                dng.writeByteBuffer(it, android.util.Size(output.rawWidth, output.rawHeight), buf, 0)
+                            }
+                        }
+                        ok = true
+                    } catch (e: Exception) {
+                        Log.e(TAG, "save merged dng", e)
+                    }
+                    main.post { listener.onRawSaved(ok) }
+                }
+            }
+        }
+    }
+
+    private fun writeExif(uri: Uri, job: HdrJob) {
+        val r = job.frames.last().result
+        context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+            val ex = ExifInterface(pfd.fileDescriptor)
+            val now = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
+            ex.setAttribute(ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER)
+            ex.setAttribute(ExifInterface.TAG_MODEL, android.os.Build.MODEL)
+            ex.setAttribute(ExifInterface.TAG_SOFTWARE, "IbnulHeysem HDR+ ${job.frames.size} frames")
+            ex.setAttribute(ExifInterface.TAG_DATETIME, now)
+            ex.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
+            ex.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+            r.get(CaptureResult.SENSOR_SENSITIVITY)?.let { ex.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, it.toString()) }
+            r.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { ex.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, (it / 1e9).toString()) }
+            job.info.aperture?.let { ex.setAttribute(ExifInterface.TAG_F_NUMBER, it.toString()) }
+            job.info.focalLength?.let { ex.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${(it * 100).toInt()}/100") }
+            ex.saveAttributes()
+        }
+    }
+
+    private fun errorReport(job: HdrJob, error: Throwable?): String {
+        val sw = java.io.StringWriter()
+        error?.printStackTrace(java.io.PrintWriter(sw))
+        val r = job.frames.last().result
+        return buildString {
+            appendLine("İbnü'l Heysem HDR+ hata raporu")
+            appendLine("Kamera ${job.info.id}, ${job.frames.size} kare, döndürme ${job.rotation}")
+            appendLine("ISO ${r.get(CaptureResult.SENSOR_SENSITIVITY)}, pozlama ${r.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns")
+            appendLine("GPU: ${processor.initError}")
+            appendLine()
+            append(sw.toString())
         }
     }
 
@@ -473,9 +687,19 @@ class CameraController(private val context: Context, private val listener: Camer
     }
 
     private fun onRaw(reader: ImageReader) {
+        // Tampon dolmasın: alınabilecek yer kalmadıysa halkadaki en eski kareyi bırak
+        if (ring.isNotEmpty() && ring.size + heldByJob + pendingRaw.size >= RAW_MAX_IMAGES - 1) {
+            try { ring.removeFirst().close() } catch (_: Exception) {}
+        }
         val image = try { reader.acquireNextImage() } catch (e: Exception) { null } ?: return
-        pendingRaw[image.timestamp] = image
-        tryPairRaw(image.timestamp)
+        if (stillRawExpected > 0 && !ringMode) {
+            pendingRaw[image.timestamp] = image
+            tryPairRaw(image.timestamp)
+            return
+        }
+        if (!ringMode) { image.close(); return }
+        ring.addLast(image)
+        while (ring.size > RING_SIZE) try { ring.removeFirst().close() } catch (_: Exception) {}
     }
 
     private fun tryPairRaw(ts: Long) {
@@ -483,6 +707,7 @@ class CameraController(private val context: Context, private val listener: Camer
         val image = pendingRaw[ts] ?: return
         pendingResults.remove(ts)
         pendingRaw.remove(ts)
+        if (stillRawExpected > 0) stillRawExpected--
         val tag = result.request.tag as? ShotTag
         if (tag == null) { image.close(); return }
         saver.execute {

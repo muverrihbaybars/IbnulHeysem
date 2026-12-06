@@ -1,0 +1,60 @@
+// Malvar-He-Cutler demozaik, renk matrisi, ton eğrisi, sRGB.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) readonly buffer Acc { vec4 acc[]; };
+layout(rgba8, binding = 0) writeonly uniform highp image2D outImg;
+uniform ivec2 uSize;     // tam RAW boyutu
+uniform ivec4 uCfa;
+uniform mat3 uCcm;       // beyaz dengeli kamera RGB -> doğrusal sRGB
+uniform float uGain;     // pozlama kazancı
+uniform float uShoulder; // bu değerin üstü yumuşakça sıkıştırılır
+uniform float uContrast; // S eğrisi miktarı (0..1)
+
+float B(int x, int y) {
+    // Kenarda aynalama (Bayer düzenini bozmaz)
+    if (x < 0) x = -x; else if (x >= uSize.x) x = 2 * (uSize.x - 1) - x;
+    if (y < 0) y = -y; else if (y >= uSize.y) y = 2 * (uSize.y - 1) - y;
+    return acc[(y >> 1) * (uSize.x >> 1) + (x >> 1)][(x & 1) + 2 * (y & 1)];
+}
+
+float tone(float x) {
+    float t = uShoulder;
+    return x <= t ? x : t + (1.0 - t) * (1.0 - exp(-(x - t) / (1.0 - t)));
+}
+
+float srgb(float x) {
+    return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    int x = p.x, y = p.y;
+    int pos = (x & 1) + 2 * (y & 1);
+    int c = uCfa[pos];
+
+    float C = B(x, y);
+    float h1 = B(x - 1, y) + B(x + 1, y);
+    float h2 = B(x - 2, y) + B(x + 2, y);
+    float v1 = B(x, y - 1) + B(x, y + 1);
+    float v2 = B(x, y - 2) + B(x, y + 2);
+    float dg = B(x - 1, y - 1) + B(x + 1, y - 1) + B(x - 1, y + 1) + B(x + 1, y + 1);
+
+    float gAt = (4.0 * C + 2.0 * (h1 + v1) - (h2 + v2)) * 0.125;
+    float horiz = (5.0 * C + 4.0 * h1 - h2 - dg + 0.5 * v2) * 0.125;
+    float vert = (5.0 * C + 4.0 * v1 - v2 - dg + 0.5 * h2) * 0.125;
+    float diag = (6.0 * C + 2.0 * dg - 1.5 * (h2 + v2)) * 0.125;
+
+    vec3 rgb;
+    if (c == 0) rgb = vec3(C, gAt, diag);
+    else if (c == 3) rgb = vec3(diag, gAt, C);
+    else {
+        // Yeşil piksel: yatay komşu kırmızı mı?
+        int hc = uCfa[((x & 1) ^ 1) + 2 * (y & 1)];
+        rgb = hc == 0 ? vec3(horiz, C, vert) : vec3(vert, C, horiz);
+    }
+    vec3 lin = max(uCcm * max(rgb, vec3(0.0)), vec3(0.0)) * uGain;
+    vec3 o = vec3(srgb(tone(lin.r)), srgb(tone(lin.g)), srgb(tone(lin.b)));
+    o = clamp(o, 0.0, 1.0);
+    o = mix(o, o * o * (3.0 - 2.0 * o), uContrast);
+    imageStore(outImg, p, vec4(o, 1.0));
+}

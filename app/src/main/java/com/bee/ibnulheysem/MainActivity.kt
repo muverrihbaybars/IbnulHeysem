@@ -63,6 +63,7 @@ class MainActivity : Activity(), CameraListener {
     private lateinit var txtInfo: TextView
     private lateinit var txtStatus: TextView
     private lateinit var btnRaw: TextView
+    private lateinit var btnHdr: TextView
     private lateinit var btnPro: TextView
     private lateinit var lensRow: LinearLayout
     private lateinit var lensWide: TextView
@@ -118,6 +119,7 @@ class MainActivity : Activity(), CameraListener {
         txtInfo = findViewById(R.id.txtInfo)
         txtStatus = findViewById(R.id.txtStatus)
         btnRaw = findViewById(R.id.btnRaw)
+        btnHdr = findViewById(R.id.btnHdr)
         btnPro = findViewById(R.id.btnPro)
         lensRow = findViewById(R.id.lensRow)
         lensWide = findViewById(R.id.lensWide)
@@ -145,6 +147,7 @@ class MainActivity : Activity(), CameraListener {
 
         controller = CameraController(this, this)
         controller.rawEnabled = prefs.getBoolean("raw", false)
+        controller.hdrEnabled = prefs.getBoolean("hdr", true)
         backId = prefs.getString("lens", ID_MAIN) ?: ID_MAIN
 
         lensWide.isEnabled = controller.isAvailable(ID_WIDE)
@@ -164,9 +167,23 @@ class MainActivity : Activity(), CameraListener {
             controller.rawEnabled = !controller.rawEnabled
             btnRaw.isSelected = controller.rawEnabled
             prefs.edit().putBoolean("raw", controller.rawEnabled).apply()
-            toast(if (controller.rawEnabled) "JPEG + RAW (DNG)" else "Yalnız JPEG")
+            toast(when {
+                !controller.rawEnabled -> "Yalnız JPEG"
+                controller.hdrEnabled && btnHdr.isEnabled -> "JPEG + birleştirilmiş RAW (DNG)"
+                else -> "JPEG + RAW (DNG)"
+            })
         }
         btnRaw.isSelected = controller.rawEnabled
+
+        btnHdr.setOnClickListener {
+            if (busy) return@setOnClickListener
+            controller.hdrEnabled = !controller.hdrEnabled
+            btnHdr.isSelected = controller.hdrEnabled
+            prefs.edit().putBoolean("hdr", controller.hdrEnabled).apply()
+            controller.updatePreview()
+            toast(if (controller.hdrEnabled) "HDR+ açık: çok kareli birleştirme" else "HDR+ kapalı: tek kare")
+        }
+        btnHdr.isSelected = controller.hdrEnabled
 
         btnPro.setOnClickListener {
             val show = proPanel.visibility != View.VISIBLE
@@ -245,6 +262,7 @@ class MainActivity : Activity(), CameraListener {
     }
 
     override fun onDestroy() {
+        controller.release()
         sound.release()
         super.onDestroy()
     }
@@ -310,9 +328,11 @@ class MainActivity : Activity(), CameraListener {
 
     // ------------------------------------------------------------------ CameraListener
 
-    override fun onCameraReady(info: CameraInfo, rawActive: Boolean) {
+    override fun onCameraReady(info: CameraInfo, rawActive: Boolean, hdrCapable: Boolean) {
         btnRaw.isEnabled = rawActive
         btnRaw.isSelected = controller.rawEnabled && rawActive
+        btnHdr.isEnabled = hdrCapable
+        btnHdr.isSelected = controller.hdrEnabled && hdrCapable
         buildProItems(info)
         hideStatus()
     }
@@ -368,6 +388,22 @@ class MainActivity : Activity(), CameraListener {
 
     override fun onRawSaved(ok: Boolean) {
         if (!ok) toast("DNG kaydedilemedi")
+    }
+
+    override fun onProcessing(frames: Int) {
+        showStatus("HDR+ işleniyor · $frames kare")
+    }
+
+    private val hideSummary = Runnable { hideStatus() }
+
+    override fun onHdrDone(summary: String) {
+        showStatus(summary)
+        txtStatus.removeCallbacks(hideSummary)
+        txtStatus.postDelayed(hideSummary, 2500)
+    }
+
+    override fun onHdrUnavailable(message: String) {
+        toast(message)
     }
 
     // ------------------------------------------------------------------ Pro paneli

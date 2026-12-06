@@ -12,21 +12,33 @@ import java.io.OutputStream
 object PhotoSaver {
 
     const val FOLDER = "DCIM/IbnulHeysem"
+    const val LOG_FOLDER = "Download/IbnulHeysem"
 
     private fun collection(): Uri =
         MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
 
-    fun save(resolver: ContentResolver, fileName: String, mime: String, writer: (OutputStream) -> Unit): Uri? {
+    /**
+     * [writer] dosyayı yazar; [after] dosya henüz "bekliyor" durumundayken çalışır (ör. EXIF eklemek için).
+     */
+    fun save(
+        resolver: ContentResolver,
+        fileName: String,
+        mime: String,
+        after: ((Uri) -> Unit)? = null,
+        writer: (OutputStream) -> Unit,
+    ): Uri? {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
             put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
+            put(MediaStore.Images.ImageColumns.DATE_TAKEN, System.currentTimeMillis())
         }
         val uri = resolver.insert(collection(), values) ?: return null
         try {
             resolver.openOutputStream(uri)?.use { writer(it) }
                 ?: throw IllegalStateException("Dosya açılamadı")
+            after?.let { try { it(uri) } catch (_: Exception) {} }
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
@@ -35,6 +47,20 @@ object PhotoSaver {
             resolver.delete(uri, null, null)
             throw e
         }
+    }
+
+    /** Hata günlüğünü İndirilenler/IbnulHeysem klasörüne yazar (telefona bağlanmadan hata görebilmek için). */
+    fun saveText(resolver: ContentResolver, fileName: String, text: String): Uri? = try {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, LOG_FOLDER)
+        }
+        resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)?.also { uri ->
+            resolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
+        }
+    } catch (e: Exception) {
+        null
     }
 
     fun thumbnail(resolver: ContentResolver, uri: Uri): Bitmap? =

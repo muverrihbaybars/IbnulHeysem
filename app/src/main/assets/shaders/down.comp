@@ -1,0 +1,17 @@
+// Piramit için kutu filtresiyle küçültme.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform highp sampler2D src;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 uDstSize;
+uniform ivec2 uSrcSize;
+uniform int uFactor;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uDstSize.x || p.y >= uDstSize.y) return;
+    float s = 0.0;
+    for (int j = 0; j < uFactor; j++)
+        for (int i = 0; i < uFactor; i++)
+            s += texelFetch(src, min(p * uFactor + ivec2(i, j), uSrcSize - 1), 0).r;
+    imageStore(dst, p, vec4(s / float(uFactor * uFactor)));
+}

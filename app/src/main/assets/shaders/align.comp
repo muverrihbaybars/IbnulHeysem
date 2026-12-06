@@ -1,0 +1,48 @@
+// Karo eşleştirme: her karo için, kaba katmandan gelen tahminin çevresinde en iyi kaydırmayı arar.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform highp sampler2D refImg;
+layout(binding = 1) uniform highp sampler2D altImg;
+layout(std430, binding = 1) readonly buffer Prev { ivec2 prevAlign[]; };
+layout(std430, binding = 2) writeonly buffer Out { ivec2 outAlign[]; };
+uniform ivec2 uSize;      // bu katmanın boyutu
+uniform ivec2 uTiles;     // karo sayısı
+uniform int uTile;        // karo kenarı (piksel)
+uniform int uRadius;      // arama yarıçapı
+uniform ivec2 uPrevTiles; // kaba katmanın karo sayısı
+uniform int uPrevTile;
+uniform int uFactor;      // kaba katmandan bu katmana büyütme
+uniform int uUsePrev;
+uniform int uL2;          // 1: kare fark, 0: mutlak fark
+
+void main() {
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (t.x >= uTiles.x || t.y >= uTiles.y) return;
+    ivec2 init = ivec2(0);
+    if (uUsePrev == 1) {
+        ivec2 c = (t * uTile + uTile / 2) / uFactor;
+        ivec2 pt = clamp(c / uPrevTile, ivec2(0), uPrevTiles - 1);
+        init = prevAlign[pt.y * uPrevTiles.x + pt.x] * uFactor;
+    }
+    ivec2 base = t * uTile;
+    ivec2 maxP = uSize - 1;
+    float best = 3.0e38;
+    ivec2 bestD = init;
+    for (int dy = -uRadius; dy <= uRadius; dy++) {
+        for (int dx = -uRadius; dx <= uRadius; dx++) {
+            ivec2 d = init + ivec2(dx, dy);
+            float cost = 0.0;
+            for (int j = 0; j < uTile; j++) {
+                for (int i = 0; i < uTile; i++) {
+                    ivec2 p = min(base + ivec2(i, j), maxP);
+                    ivec2 q = clamp(p + d, ivec2(0), maxP);
+                    float diff = texelFetch(refImg, p, 0).r - texelFetch(altImg, q, 0).r;
+                    cost += (uL2 == 1) ? diff * diff : abs(diff);
+                }
+            }
+            // Eşitlikte küçük kaydırmayı tercih et
+            cost *= 1.0 + 1.0e-4 * float(dx * dx + dy * dy);
+            if (cost < best) { best = cost; bestD = d; }
+        }
+    }
+    outAlign[t.y * uTiles.x + t.x] = bestD;
+}

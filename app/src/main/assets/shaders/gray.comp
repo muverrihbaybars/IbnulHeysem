@@ -1,0 +1,19 @@
+// Bayer 2x2 bloğunun ortalaması: yarım çözünürlüklü gri görüntü (hizalama ve ağırlık için).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };
+layout(r32f, binding = 0) writeonly uniform highp image2D outGray;
+uniform ivec2 uSize;     // gri boyut (RAW / 2)
+uniform int uStride;     // satır adımı, 16 bit birimiyle
+uniform vec4 uBlack;     // 2x2 konum sırasıyla siyah seviye
+uniform float uInvRange; // 1 / (beyaz - siyah)
+uniform float uExpScale; // pozlamayı referansa eşitleme çarpanı
+
+float rawAt(int x, int y) { int i = y * uStride + x; return rawPx(i, raw[i >> 1]); }
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    int x = p.x * 2, y = p.y * 2;
+    vec4 v = vec4(rawAt(x, y), rawAt(x + 1, y), rawAt(x, y + 1), rawAt(x + 1, y + 1)) - uBlack;
+    imageStore(outGray, p, vec4(dot(v, vec4(0.25)) * uInvRange * uExpScale));
+}

@@ -1,0 +1,51 @@
+// Sağlam birleştirme: hizalanmış alternatif kareyi, referansla farkı gürültüye göre
+// küçükse ekler, büyükse (hareket, hizalama hatası) dışarıda bırakır.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform highp sampler2D refGray;
+layout(binding = 1) uniform highp sampler2D altGray;
+layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };
+layout(std430, binding = 2) readonly buffer Align { ivec2 align[]; };
+layout(std430, binding = 3) buffer Acc { vec4 acc[]; };
+layout(std430, binding = 4) buffer Wsum { float wsum[]; };
+uniform ivec2 uSize;     // gri boyut
+uniform int uStride;
+uniform vec4 uBlack;
+uniform float uInvRange;
+uniform float uExpScale;
+uniform ivec2 uTiles;
+uniform int uTile;
+uniform vec2 uNoise;     // gürültü modeli: varyans = S*x + O
+uniform vec2 uThresh;    // fark/sigma için tam ağırlık ve sıfır ağırlık eşikleri
+
+float rawAt(int x, int y) { int i = y * uStride + x; return rawPx(i, raw[i >> 1]); }
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    ivec2 t = min(p / uTile, uTiles - 1);
+    ivec2 q = p + align[t.y * uTiles.x + t.x];
+    ivec2 maxP = uSize - 1;
+    if (q.x < 0 || q.y < 0 || q.x > maxP.x || q.y > maxP.y) return;
+
+    float diff = 0.0;
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            ivec2 o = ivec2(ox, oy);
+            float a = texelFetch(refGray, clamp(p + o, ivec2(0), maxP), 0).r;
+            float b = texelFetch(altGray, clamp(q + o, ivec2(0), maxP), 0).r;
+            diff += abs(a - b);
+        }
+    }
+    diff /= 9.0;
+    float g = max(texelFetch(refGray, p, 0).r, 0.0);
+    // Gri, 4 pikselin ortalaması (varyans/4); iki karenin farkı (x2)
+    float sigma = sqrt(max(0.5 * (uNoise.x * g + uNoise.y), 1.0e-12));
+    float w = 1.0 - smoothstep(uThresh.x, uThresh.y, diff / sigma);
+    if (w <= 0.0) return;
+
+    int x = q.x * 2, y = q.y * 2;
+    vec4 v = (vec4(rawAt(x, y), rawAt(x + 1, y), rawAt(x, y + 1), rawAt(x + 1, y + 1)) - uBlack) * (uInvRange * uExpScale);
+    int i = p.y * uSize.x + p.x;
+    acc[i] += w * v;
+    wsum[i] += w;
+}
