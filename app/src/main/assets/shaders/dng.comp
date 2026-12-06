@@ -4,6 +4,7 @@ layout(std430, binding = 3) readonly buffer Acc { vec4 acc[]; };
 layout(std430, binding = 4) readonly buffer Wsum { float wsum[]; };
 layout(std430, binding = 5) writeonly buffer Out { uint outRaw[]; };
 uniform ivec2 uSize;  // gri boyut
+uniform float uNorm;  // birikim çarpanı (Wiener: 1 / kare sayısı)
 uniform vec4 uBlack;
 uniform float uRange; // beyaz - siyah
 uniform float uWhite;
@@ -12,7 +13,7 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= uSize.x || p.y >= uSize.y) return;
     int i = p.y * uSize.x + p.x;
-    vec4 v = acc[i] / max(wsum[i], 1.0e-6);
+    vec4 v = acc[i] * uNorm / max(wsum[i], 1.0e-6);
     uvec4 u = uvec4(clamp(uBlack + v * uRange, vec4(0.0), vec4(uWhite)) + 0.5);
     outRaw[(2 * p.y) * uSize.x + p.x] = u.x | (u.y << 16);
     outRaw[(2 * p.y + 1) * uSize.x + p.x] = u.z | (u.w << 16);

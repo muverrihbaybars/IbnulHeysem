@@ -770,7 +770,8 @@ class CameraController(private val context: Context, private val listener: Camer
                     output.bitmap.recycle()
                 }
                 val secs = (SystemClock.elapsedRealtime() - job.startMs) / 1000.0
-                val summary = String.format(Locale("tr"), "%s %d kare · %.1f sn", job.label, output.frameCount, secs)
+                val summary = String.format(Locale("tr"), "%s %d kare · %.1f sn", job.label, output.frameCount, secs) +
+                    (job.note?.let { " · $it" } ?: "")
                 main.post {
                     listener.onPhotoSaved(uri, err)
                     if (uri != null) listener.onHdrDone(summary)
@@ -826,7 +827,15 @@ class CameraController(private val context: Context, private val listener: Camer
             appendLine("İbnü'l Heysem ${job.label} hata raporu")
             appendLine("Kamera ${job.info.id}, $count, döndürme ${job.rotation}")
             if (r != null) appendLine("ISO ${r.get(CaptureResult.SENSOR_SENSITIVITY)}, pozlama ${r.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns")
-            appendLine("GPU: ${processor.initError}")
+            appendLine("Birleştirilen kare: ${job.mergedCount}" + (job.note?.let { " ($it)" } ?: ""))
+            appendLine("GPU: ${processor.gpuInfo}" + (processor.initError?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""))
+            try {
+                val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                val mi = android.app.ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
+                appendLine("Bellek: boş ${mi.availMem / 1048576} MB / toplam ${mi.totalMem / 1048576} MB" +
+                    if (mi.lowMemory) " (düşük bellek)" else "")
+            } catch (_: Exception) {}
+            try { appendLine("Sürüm: ${context.packageManager.getPackageInfo(context.packageName, 0).versionName}") } catch (_: Exception) {}
             appendLine()
             append(sw.toString())
         }

@@ -40,6 +40,8 @@ abstract class Shot(
     @Volatile var refResult: TotalCaptureResult? = null
     /** Birleştirilen kare sayısı. */
     @Volatile var mergedCount = 0
+    /** İşlemede olağan dışı bir durum (ör. GPU belleği doldu, daha az kareyle devam edildi). */
+    @Volatile var note: String? = null
     abstract val label: String
     /** Görüntüleri bırakır (kamera kapanırken). */
     abstract fun releaseImages()
@@ -144,9 +146,11 @@ class HdrProcessor(private val context: Context) {
         // 4 → gürültü 2,4 kat az; 8 → 2,95 kat, hayalet yok; 16 → 3,4 kat, hareketli nesnede hafif iz.
         const val WIENER_K = 8f
 
-        // Gece karelerini GPU'ya alırken bellek biterse işleme için yer açmak üzere bırakılan kare sayısı
-        // (işleme ~110 MB ister; kare ~25 MB)
-        private const val OOM_DROP = 5
+        // Gece: kareler geldikçe birleştirilir, hepsi birden GPU'da tutulmaz (kare ~25 MB, işleme ~100 MB).
+        // İlk NIGHT_CANDIDATES kare içinden en neti referans olur; sonra her kare gelir gelmez birleştirilip silinir.
+        // NIGHT_RESIDENT: birleştirilmeyi bekleyen en çok kare (kamera tamponlarını boşaltmak için).
+        private const val NIGHT_CANDIDATES = 4
+        private const val NIGHT_RESIDENT = 4
 
         // Bitirme (v0.5'te Bee'nin çekimleriyle ayarlanacak)
         const val BASE_GAIN = 1.15f
@@ -193,7 +197,8 @@ class HdrProcessor(private val context: Context) {
     /** GPU sorununda telefona kaydedilecek ayrıntılı rapor (yoksa null). */
     @Volatile var gpuReport: String? = null
         private set
-    private var gpuInfo = ""
+    var gpuInfo = ""
+        private set
 
     init {
         handler.post {
@@ -348,10 +353,24 @@ class HdrProcessor(private val context: Context) {
         GLES31.glMemoryBarrier(GLES31.GL_ALL_BARRIER_BITS)
     }
 
+    class GpuOomException(msg: String) : IllegalStateException(msg)
+
     private fun glCheck(what: String) {
         val e = GLES20.glGetError()
-        if (e == GLES20.GL_OUT_OF_MEMORY) throw IllegalStateException("GPU belleği yetmedi (0x505, $what)")
+        if (e == GLES20.GL_OUT_OF_MEMORY) throw GpuOomException("GPU belleği yetmedi (0x505, $what)")
         if (e != GLES20.GL_NO_ERROR) throw IllegalStateException("GL hatası 0x${Integer.toHexString(e)} ($what)")
+    }
+
+    /** Bekleyen GL hatası: yoksa false, bellek yetmediyse (bayraklar temizlenip) true, başka hatada istisna. */
+    private fun oomPending(what: String): Boolean {
+        val e = GLES20.glGetError()
+        if (e == GLES20.GL_NO_ERROR) return false
+        if (e == GLES20.GL_OUT_OF_MEMORY) {
+            Log.w(TAG, "GPU belleği doldu ($what)")
+            clearGlErrors()
+            return true
+        }
+        throw IllegalStateException("GL hatası 0x${Integer.toHexString(e)} ($what)")
     }
 
     private val ownedBuffers = ArrayList<Int>()
@@ -372,6 +391,11 @@ class HdrProcessor(private val context: Context) {
     private fun deleteBuffer(id: Int) {
         GLES20.glDeleteBuffers(1, intArrayOf(id), 0)
         ownedBuffers.remove(id)
+    }
+
+    private fun deleteTexture(id: Int) {
+        GLES20.glDeleteTextures(1, intArrayOf(id), 0)
+        ownedTextures.remove(id)
     }
 
     private fun newTexture(w: Int, h: Int, format: Int): Int {
@@ -447,61 +471,114 @@ class HdrProcessor(private val context: Context) {
             val ups = job.withImages { job.frames.map { upload(job.info, it) } } ?: throw IllegalStateException("Kamera kapandı")
             job.releaseImages()
             onUploaded()
-            return process(job, ups, ups.size - 1, wiener = false, extraGain = 2f.pow(-job.evBiasStops))
+            return process(job, ups.last(), ups.dropLast(1), next = { null }, onStreamEnd = {},
+                wiener = false, extraGain = 2f.pow(-job.evBiasStops))
         } finally {
             freeAll()
         }
     }
 
+    /**
+     * Gece: kareler kameradan geldikçe GPU'ya kopyalanır. İlk birkaç kareden en neti referans seçilir,
+     * sonraki kareler gelir gelmez hizalanıp birleştirilir ve silinir. Böylece GPU'da aynı anda en çok
+     * referans + NIGHT_RESIDENT kare durur (önceden bütün kareler birden: 10 karede bellek yetmedi).
+     */
     private fun runNight(job: NightJob, cb: HdrCallback, onUploaded: () -> Unit): HdrOutput {
         try {
-            // 1) Kareler geldikçe GPU'ya kopyala, kamera tamponunu hemen geri ver
-            val ups = ArrayList<Up>()
-            var outOfMemory = false
-            var arrived = 0
+            val pending = ArrayDeque<Up>()   // GPU'da, birleştirilmeyi bekleyen
+            var received = 0                 // GPU'ya alınan
+            var arrived = 0                  // kameradan gelen
+            var full = false                 // GPU belleği doldu: yeni kare alınmaz
             var lastArrival = SystemClock.elapsedRealtime()
-            while (true) {
-                if (ups.size >= job.expected - job.failed.get()) break
-                val f = job.queue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS)
-                val now = SystemClock.elapsedRealtime()
-                if (f != null) {
-                    arrived++
-                    if (outOfMemory) { try { f.image.close() } catch (_: Exception) {}; continue }
+
+            fun accept(f: RawFrame) {
+                arrived++
+                lastArrival = SystemClock.elapsedRealtime()
+                try {
+                    if (full) return
                     // Önceki bir işten kalan hata bayrağı bu kareye yüklenmesin
                     clearGlErrors()
-                    val up = job.ifActive { upload(job.info, f) }
-                    try { f.image.close() } catch (_: Exception) {}
-                    if (up == null) break
-                    // Bellek yetmezse: yeni kare alma, işleme için yer açmak üzere son birkaç kareyi bırak
-                    GLES20.glFinish()
-                    if (GLES20.glGetError() == GLES20.GL_OUT_OF_MEMORY) {
-                        outOfMemory = true
-                        deleteBuffer(up.buf)
-                        repeat(minOf(OOM_DROP, ups.size - 2).coerceAtLeast(0)) { deleteBuffer(ups.removeAt(ups.size - 1).buf) }
-                        while (GLES20.glGetError() != GLES20.GL_NO_ERROR) { }
-                        Log.w(TAG, "Gece: GPU belleği doldu, ${ups.size} kareyle devam")
-                        continue
+                    val up = try {
+                        job.ifActive { upload(job.info, f) } ?: return
+                    } catch (e: GpuOomException) {
+                        full = true
+                        clearGlErrors()
+                        Log.w(TAG, "Gece: kare yüklenirken GPU belleği doldu ($received kare alındı)")
+                        return
                     }
-                    ups.add(up)
-                    lastArrival = now
-                    cb.onFrame(job, ups.size, job.expected)
-                    continue
+                    GLES20.glFinish()
+                    if (oomPending("kare yükleme")) {
+                        full = true
+                        deleteBuffer(up.buf)
+                        return
+                    }
+                    pending.addLast(up)
+                    received++
+                    cb.onFrame(job, received, job.expected)
+                } finally {
+                    try { f.image.close() } catch (_: Exception) {}
                 }
-                if (job.isCancelled) break
-                if (job.captureEnded && now - lastArrival > 1500) break
-                if (now - job.startMs > job.timeoutMs) break
             }
-            job.drain()
-            onUploaded()
-            if (job.isCancelled) throw IllegalStateException("Kamera kapandı")
-            if (ups.size < 2) throw IllegalStateException("Yeterli kare alınamadı (${ups.size}/${job.expected}; " +
-                "kameradan gelen $arrived" + (if (outOfMemory) ", GPU belleği doldu" else "") + ")")
-            val t0 = SystemClock.elapsedRealtime()
 
-            // 2) En net kareyi referans seç
-            val ref = sharpest(ups)
-            Log.i(TAG, "Gece: ${ups.size} kare, referans $ref, netlik ölçümü ${SystemClock.elapsedRealtime() - t0} ms")
-            return process(job, ups, ref, wiener = true, extraGain = job.extraGain)
+            fun ended(): Boolean {
+                val now = SystemClock.elapsedRealtime()
+                return full || job.isCancelled ||
+                    arrived >= job.expected - job.failed.get() ||
+                    (job.captureEnded && now - lastArrival > 1500) ||
+                    now - job.startMs > job.timeoutMs
+            }
+
+            /** Kuyrukta bekleyen kareleri (sınır dolana dek) hemen GPU'ya al: kamera tamponları boşalsın. */
+            fun pump() {
+                while (pending.size < NIGHT_RESIDENT && !full) accept(job.queue.poll() ?: break)
+            }
+
+            /** Birleştirilecek sıradaki kare; çekim bittiyse null. */
+            fun next(): Up? {
+                while (true) {
+                    pump()
+                    if (pending.isNotEmpty()) return pending.removeFirst()
+                    if (ended()) return null
+                    accept(job.queue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue)
+                }
+            }
+
+            var streamDone = false
+            fun endStream() {
+                if (streamDone) return
+                streamDone = true
+                job.drain()
+                onUploaded()
+            }
+
+            // 1) Referans adayları
+            while (pending.size < NIGHT_CANDIDATES && !ended()) {
+                pump()
+                if (pending.size >= NIGHT_CANDIDATES) break
+                job.queue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS)?.let { accept(it) }
+            }
+            if (job.isCancelled) { endStream(); throw IllegalStateException("Kamera kapandı") }
+            if (pending.size < 2 && ended()) {
+                endStream()
+                throw IllegalStateException("Yeterli kare alınamadı (${pending.size}/${job.expected}; " +
+                    "kameradan gelen $arrived" + (if (full) ", GPU belleği doldu" else "") + ")")
+            }
+            if (pending.isEmpty()) { endStream(); throw IllegalStateException("Kare gelmedi (0/${job.expected})") }
+
+            // 2) Adaylar içinden en net kare referans
+            val t0 = SystemClock.elapsedRealtime()
+            val cand = pending.toList()
+            val refIdx = sharpest(cand)
+            val ref = cand[refIdx]
+            pending.remove(ref)
+            Log.i(TAG, "Gece: ${cand.size} aday, referans $refIdx, netlik ölçümü ${SystemClock.elapsedRealtime() - t0} ms")
+
+            // 3) Kalan adaylar ve gelen kareler sırayla birleştirilir
+            val out = process(job, ref, emptyList(), next = { next() }, onStreamEnd = { endStream() },
+                wiener = true, extraGain = job.extraGain)
+            if (full && job.note == null) job.note = "GPU belleği doldu"
+            Log.i(TAG, "Gece: kameradan $arrived, GPU'ya $received, birleştirilen ${job.mergedCount}")
+            return out
         } finally {
             job.drain()
             freeAll()
@@ -537,6 +614,8 @@ class HdrProcessor(private val context: Context) {
             }
         }
         glCheck("netlik")
+        deleteBuffer(part)
+        deleteTexture(tex)
         Log.i(TAG, "Netlik: " + scores.joinToString { String.format(Locale.US, "%.1f", it) })
         return scores.indices.maxByOrNull { scores[it] } ?: (ups.size - 1)
     }
@@ -544,20 +623,21 @@ class HdrProcessor(private val context: Context) {
     /**
      * Hizalama, birleştirme ve bitirme. [wiener]: gece modu (frekans alanında birleştirme),
      * değilse piksel düzeyinde sağlam birleştirme.
+     * Önce [initial] kareler, sonra [next] null dönene dek gelen kareler birleştirilir; her kare
+     * birleştirilir birleştirilmez GPU'dan silinir. Kareler bitince [onStreamEnd] çağrılır.
+     * Birleştirme sırasında GPU belleği biterse hata verilmez: o ana kadar birleştirilen karelerle devam edilir.
      */
-    private fun process(job: Shot, ups: List<Up>, ref: Int, wiener: Boolean, extraGain: Float): HdrOutput {
+    private fun process(job: Shot, refUp: Up, initial: List<Up>, next: () -> Up?, onStreamEnd: () -> Unit,
+                        wiener: Boolean, extraGain: Float): HdrOutput {
         val tUp = SystemClock.elapsedRealtime()
-        val W = ups[0].w
-        val H = ups[0].h
+        val W = refUp.w
+        val H = refUp.h
         val qw = W / 2
         val qh = H / 2
-        val n = ups.size
         val info = job.info
-        val metas = ups.map { it.meta }
-        val refMeta = metas[ref]
-        val refRes = ups[ref].result
+        val refMeta = refUp.meta
+        val refRes = refUp.result
         job.refResult = refRes
-        job.mergedCount = n
 
         // Gürültü modeli (normalleştirilmiş [0,1] sinyal için varyans = S*x + O)
         var s = 0.0; var o = 0.0
@@ -581,12 +661,12 @@ class HdrProcessor(private val context: Context) {
         val acc = newBuffer(qw.toLong() * qh * 16)
         val wsum = newBuffer(qw.toLong() * qh * 4)
 
-        fun pyramid(i: Int, g: IntArray) {
-            val m = metas[i]
+        fun pyramid(u: Up, g: IntArray) {
+            val m = u.meta
             use("gray")
-            bindSsbo(0, ups[i].buf)
+            bindSsbo(0, u.buf)
             bindImage(0, g[0], GLES31.GL_WRITE_ONLY, GLES30.GL_R32F)
-            u2i("uSize", qw, qh); u1i("uStride", ups[i].stride); u4f("uBlack", m.black)
+            u2i("uSize", qw, qh); u1i("uStride", u.stride); u4f("uBlack", m.black)
             u1f("uInvRange", 1f / m.range); u1f("uExpScale", (refMeta.exposure / m.exposure).toFloat())
             dispatch(qw, qh)
             use("down")
@@ -621,11 +701,11 @@ class HdrProcessor(private val context: Context) {
         // Wiener karoları 8 piksel adımla, -8'den başlayarak bütün görüntüyü örter
         val mx = (qw + 7) / 8 + 1
         val my = (qh + 7) / 8 + 1
-        fun wienerPass(i: Int, refOnly: Boolean) {
-            val m = metas[i]
+        fun wienerPass(u: Up, refOnly: Boolean) {
+            val m = u.meta
             use("wiener")
-            bindSsbo(0, ups[i].buf); bindSsbo(1, ups[ref].buf); bindSsbo(2, aligns[0]); bindSsbo(3, acc)
-            u2i("uSize", qw, qh); u1i("uStride", ups[i].stride); u1i("uStrideRef", ups[ref].stride)
+            bindSsbo(0, u.buf); bindSsbo(1, refUp.buf); bindSsbo(2, aligns[0]); bindSsbo(3, acc)
+            u2i("uSize", qw, qh); u1i("uStride", u.stride); u1i("uStrideRef", refUp.stride)
             u4f("uBlack", m.black); u4f("uBlackRef", refMeta.black)
             u1f("uInvRange", 1f / m.range); u1f("uInvRangeRef", 1f / refMeta.range)
             u1f("uExpScale", (refMeta.exposure / m.exposure).toFloat())
@@ -639,44 +719,62 @@ class HdrProcessor(private val context: Context) {
         }
 
         // Referans
-        pyramid(ref, gRef)
+        pyramid(refUp, gRef)
         if (wiener) {
+            // Ağırlık 1; Wiener'de her kare pencereli olarak tam ağırlıkla eklendiğinden sonuç bitirmede
+            // birleştirilen kare sayısına bölünür (uNorm)
             use("clear")
             bindSsbo(3, acc); bindSsbo(4, wsum)
-            u2i("uSize", qw, qh); u1f("uWeight", n.toFloat())
+            u2i("uSize", qw, qh); u1f("uWeight", 1f)
             dispatch(qw, qh)
-            wienerPass(ref, refOnly = true)
+            wienerPass(refUp, refOnly = true)
         } else {
             use("merge_init")
-            bindSsbo(0, ups[ref].buf); bindSsbo(3, acc); bindSsbo(4, wsum)
-            u2i("uSize", qw, qh); u1i("uStride", ups[ref].stride); u4f("uBlack", refMeta.black); u1f("uInvRange", 1f / refMeta.range)
+            bindSsbo(0, refUp.buf); bindSsbo(3, acc); bindSsbo(4, wsum)
+            u2i("uSize", qw, qh); u1i("uStride", refUp.stride); u4f("uBlack", refMeta.black); u1f("uInvRange", 1f / refMeta.range)
             dispatch(qw, qh)
         }
         glCheck("başlangıç")
 
-        // Diğer kareler: hizala ve birleştir
-        for (i in 0 until n) {
-            if (i == ref) continue
-            pyramid(i, gAlt)
-            align()
-            if (wiener) {
-                wienerPass(i, refOnly = false)
-            } else {
-                val m = metas[i]
-                use("merge")
-                bindSampler(0, gRef[0]); bindSampler(1, gAlt[0])
-                bindSsbo(0, ups[i].buf); bindSsbo(2, aligns[0]); bindSsbo(3, acc); bindSsbo(4, wsum)
-                u2i("uSize", qw, qh); u1i("uStride", ups[i].stride); u4f("uBlack", m.black); u1f("uInvRange", 1f / m.range)
-                u1f("uExpScale", (refMeta.exposure / m.exposure).toFloat())
-                u2i("uTiles", tiles[0][0], tiles[0][1]); u1i("uTile", TILE[0])
-                u2f("uNoise", s.toFloat(), o.toFloat()); u2f("uThresh", THRESH_LO, THRESH_HI)
-                dispatch(qw, qh)
+        // Diğer kareler: hizala, birleştir, sil
+        var merged = 1
+        var stop = false
+        fun mergeOne(u: Up) {
+            try {
+                if (stop) return
+                pyramid(u, gAlt)
+                align()
+                GLES20.glFinish()
+                if (oomPending("hizalama, kare ${merged + 1}")) { stop = true; return }
+                if (wiener) {
+                    wienerPass(u, refOnly = false)
+                } else {
+                    val m = u.meta
+                    use("merge")
+                    bindSampler(0, gRef[0]); bindSampler(1, gAlt[0])
+                    bindSsbo(0, u.buf); bindSsbo(2, aligns[0]); bindSsbo(3, acc); bindSsbo(4, wsum)
+                    u2i("uSize", qw, qh); u1i("uStride", u.stride); u4f("uBlack", m.black); u1f("uInvRange", 1f / m.range)
+                    u1f("uExpScale", (refMeta.exposure / m.exposure).toFloat())
+                    u2i("uTiles", tiles[0][0], tiles[0][1]); u1i("uTile", TILE[0])
+                    u2f("uNoise", s.toFloat(), o.toFloat()); u2f("uThresh", THRESH_LO, THRESH_HI)
+                    dispatch(qw, qh)
+                }
+                GLES20.glFinish()
+                if (oomPending("birleştirme, kare ${merged + 1}")) { stop = true; return }
+                merged++
+            } finally {
+                deleteBuffer(u.buf)
             }
-            GLES20.glFinish()
-            deleteBuffer(ups[i].buf)
-            glCheck("kare $i")
         }
-        deleteBuffer(ups[ref].buf)
+        for (u in initial) mergeOne(u)
+        while (!stop) mergeOne(next() ?: break)
+        onStreamEnd()
+        deleteBuffer(refUp.buf)
+        if (stop) job.note = "GPU belleği doldu, $merged kareyle devam edildi"
+        val n = merged
+        job.mergedCount = n
+        // Bitirmede birleştirilmiş toplam bu katsayıyla çarpılır (Wiener: kare sayısına böl)
+        val norm = if (wiener) 1f / n else 1f
         val tMerge = SystemClock.elapsedRealtime()
 
         // Birleştirilmiş DNG (isteğe bağlı)
@@ -685,7 +783,7 @@ class HdrProcessor(private val context: Context) {
             val out = newBuffer(W.toLong() * H * 2)
             use("dng")
             bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(5, out)
-            u2i("uSize", qw, qh); u4f("uBlack", refMeta.black); u1f("uRange", refMeta.range); u1f("uWhite", refMeta.white)
+            u2i("uSize", qw, qh); u1f("uNorm", norm); u4f("uBlack", refMeta.black); u1f("uRange", refMeta.range); u1f("uWhite", refMeta.white)
             dispatch(qw, qh)
             dng = readBuffer(out, W * H * 2)
             deleteBuffer(out)
@@ -700,7 +798,7 @@ class HdrProcessor(private val context: Context) {
         val clean = newBuffer(qw.toLong() * qh * 16)
         use("hotpix")
         bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(5, clean)
-        u2i("uSize", qw, qh); u1f("uRatio", HOT_RATIO); u1f("uFloor", HOT_FLOOR)
+        u2i("uSize", qw, qh); u1f("uNorm", norm); u1f("uRatio", HOT_RATIO); u1f("uFloor", HOT_FLOOR)
         dispatch(qw, qh)
         deleteBuffer(wsum)
         deleteBuffer(acc)
