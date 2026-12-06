@@ -398,10 +398,17 @@ class HdrProcessor(private val context: Context) {
     private fun bindImage(unit: Int, tex: Int, access: Int, format: Int) =
         GLES31.glBindImageTexture(unit, tex, 0, false, 0, access, format)
 
+    /** Bekleyen (önceki işlerden kalmış) GL hata bayraklarını temizler. */
+    private fun clearGlErrors() {
+        repeat(16) { if (GLES20.glGetError() == GLES20.GL_NO_ERROR) return }
+    }
+
     private fun freeAll() {
         if (ownedBuffers.isNotEmpty()) GLES20.glDeleteBuffers(ownedBuffers.size, ownedBuffers.toIntArray(), 0)
         if (ownedTextures.isNotEmpty()) GLES20.glDeleteTextures(ownedTextures.size, ownedTextures.toIntArray(), 0)
         ownedBuffers.clear(); ownedTextures.clear()
+        GLES20.glFinish()
+        clearGlErrors()
     }
 
     // ------------------------------------------------------------------ kare bilgileri
@@ -451,13 +458,17 @@ class HdrProcessor(private val context: Context) {
             // 1) Kareler geldikçe GPU'ya kopyala, kamera tamponunu hemen geri ver
             val ups = ArrayList<Up>()
             var outOfMemory = false
+            var arrived = 0
             var lastArrival = SystemClock.elapsedRealtime()
             while (true) {
                 if (ups.size >= job.expected - job.failed.get()) break
                 val f = job.queue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS)
                 val now = SystemClock.elapsedRealtime()
                 if (f != null) {
+                    arrived++
                     if (outOfMemory) { try { f.image.close() } catch (_: Exception) {}; continue }
+                    // Önceki bir işten kalan hata bayrağı bu kareye yüklenmesin
+                    clearGlErrors()
                     val up = job.ifActive { upload(job.info, f) }
                     try { f.image.close() } catch (_: Exception) {}
                     if (up == null) break
@@ -483,7 +494,8 @@ class HdrProcessor(private val context: Context) {
             job.drain()
             onUploaded()
             if (job.isCancelled) throw IllegalStateException("Kamera kapandı")
-            if (ups.size < 2) throw IllegalStateException("Yeterli kare alınamadı (${ups.size}/${job.expected})")
+            if (ups.size < 2) throw IllegalStateException("Yeterli kare alınamadı (${ups.size}/${job.expected}; " +
+                "kameradan gelen $arrived" + (if (outOfMemory) ", GPU belleği doldu" else "") + ")")
             val t0 = SystemClock.elapsedRealtime()
 
             // 2) En net kareyi referans seç
