@@ -83,7 +83,7 @@ class CameraController(private val context: Context, private val listener: Camer
         private const val NIGHT_MAX_FRAME_NS = 125_000_000L   // elde kare başına en uzun pozlama (1/8 sn; 1/5 sn bulanık çıktı)
         private const val NIGHT_TOTAL_NS = 3_000_000_000L     // hedef toplam çekim süresi
         private const val NIGHT_MIN_FRAMES = 6
-        const val NIGHT_MAX_FRAMES = 15                       // kare başına ~25 MB; GPU belleği sınırı
+        const val NIGHT_MAX_FRAMES = 10                       // kare başına ~25 MB; 15 karede telefonda GPU belleği yetmedi (0x505)
         private const val NIGHT_BRIGHTEN = 1.0                // önizleme otomatik pozlamasına göre çarpan (v0.5'te ayarlanacak)
     }
 

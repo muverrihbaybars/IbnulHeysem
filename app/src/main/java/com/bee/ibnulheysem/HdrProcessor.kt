@@ -144,6 +144,10 @@ class HdrProcessor(private val context: Context) {
         // 4 → gürültü 2,4 kat az; 8 → 2,95 kat, hayalet yok; 16 → 3,4 kat, hareketli nesnede hafif iz.
         const val WIENER_K = 8f
 
+        // Gece karelerini GPU'ya alırken bellek biterse işleme için yer açmak üzere bırakılan kare sayısı
+        // (işleme ~110 MB ister; kare ~25 MB)
+        private const val OOM_DROP = 5
+
         // Bitirme (v0.5'te Bee'nin çekimleriyle ayarlanacak)
         const val BASE_GAIN = 1.15f
         const val SHOULDER = 0.6f
@@ -346,6 +350,7 @@ class HdrProcessor(private val context: Context) {
 
     private fun glCheck(what: String) {
         val e = GLES20.glGetError()
+        if (e == GLES20.GL_OUT_OF_MEMORY) throw IllegalStateException("GPU belleği yetmedi (0x505, $what)")
         if (e != GLES20.GL_NO_ERROR) throw IllegalStateException("GL hatası 0x${Integer.toHexString(e)} ($what)")
     }
 
@@ -445,15 +450,27 @@ class HdrProcessor(private val context: Context) {
         try {
             // 1) Kareler geldikçe GPU'ya kopyala, kamera tamponunu hemen geri ver
             val ups = ArrayList<Up>()
+            var outOfMemory = false
             var lastArrival = SystemClock.elapsedRealtime()
             while (true) {
                 if (ups.size >= job.expected - job.failed.get()) break
                 val f = job.queue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS)
                 val now = SystemClock.elapsedRealtime()
                 if (f != null) {
+                    if (outOfMemory) { try { f.image.close() } catch (_: Exception) {}; continue }
                     val up = job.ifActive { upload(job.info, f) }
                     try { f.image.close() } catch (_: Exception) {}
                     if (up == null) break
+                    // Bellek yetmezse: yeni kare alma, işleme için yer açmak üzere son birkaç kareyi bırak
+                    GLES20.glFinish()
+                    if (GLES20.glGetError() == GLES20.GL_OUT_OF_MEMORY) {
+                        outOfMemory = true
+                        deleteBuffer(up.buf)
+                        repeat(minOf(OOM_DROP, ups.size - 2).coerceAtLeast(0)) { deleteBuffer(ups.removeAt(ups.size - 1).buf) }
+                        while (GLES20.glGetError() != GLES20.GL_NO_ERROR) { }
+                        Log.w(TAG, "Gece: GPU belleği doldu, ${ups.size} kareyle devam")
+                        continue
+                    }
                     ups.add(up)
                     lastArrival = now
                     cb.onFrame(job, ups.size, job.expected)
