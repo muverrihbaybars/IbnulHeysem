@@ -150,9 +150,14 @@ class HdrProcessor(private val context: Context) {
         const val CONTRAST = 0.2f
         const val SHARPEN = 0.5f
 
+        // Sıcak piksel temizliği: aynı renkteki 8 komşunun en büyüğünün HOT_RATIO katı + HOT_FLOOR'dan
+        // parlak piksel, 4 yakın komşusunun ortalamasıyla değiştirilir (birim: beyaz seviye = 1).
+        const val HOT_RATIO = 1.5f
+        const val HOT_FLOOR = 0.004f
+
         private val NIGHT_SHADERS = setOf("clear", "wiener", "sharp")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
-            "dng", "prep", "demosaic", "output")
+            "dng", "hotpix", "prep", "demosaic", "output")
 
         // Sensör renk düzeni → 2x2 konumdaki rengin sırası (0 R, 1 G_çift, 2 G_tek, 3 B)
         fun cfaColors(arrangement: Int): IntArray = when (arrangement) {
@@ -662,11 +667,20 @@ class HdrProcessor(private val context: Context) {
         val wb = refRes.get(CaptureResult.COLOR_CORRECTION_GAINS)
             ?.let { floatArrayOf(it.red, it.greenEven, it.greenOdd, it.blue) } ?: floatArrayOf(2f, 1f, 1f, 1.8f)
         val shading = shadingTexture(refRes)
-        use("prep")
-        bindSampler(0, shading.first); bindSsbo(3, acc); bindSsbo(4, wsum)
-        u2i("uSize", qw, qh); u4i("uCfa", cfa); u4f("uWb", wb); u2f("uMapSize", shading.second.toFloat(), shading.third.toFloat())
+        // Normalleştir + sıcak piksel temizliği (ayrı tampona; komşular okunurken üzerine yazılmasın)
+        val clean = newBuffer(qw.toLong() * qh * 16)
+        use("hotpix")
+        bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(5, clean)
+        u2i("uSize", qw, qh); u1f("uRatio", HOT_RATIO); u1f("uFloor", HOT_FLOOR)
         dispatch(qw, qh)
         deleteBuffer(wsum)
+        deleteBuffer(acc)
+        glCheck("sıcak piksel")
+
+        use("prep")
+        bindSampler(0, shading.first); bindSsbo(3, clean)
+        u2i("uSize", qw, qh); u4i("uCfa", cfa); u4f("uWb", wb); u2f("uMapSize", shading.second.toFloat(), shading.third.toFloat())
+        dispatch(qw, qh)
 
         // Demozaik, renk, ton
         val ccm = refRes.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { t ->
@@ -676,11 +690,11 @@ class HdrProcessor(private val context: Context) {
         val gain = boost * extraGain * BASE_GAIN
         val rgb = newTexture(W, H, GLES30.GL_RGBA8)
         use("demosaic")
-        bindSsbo(3, acc); bindImage(0, rgb, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA8)
+        bindSsbo(3, clean); bindImage(0, rgb, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA8)
         u2i("uSize", W, H); u4i("uCfa", cfa); uMat3RowMajor("uCcm", ccm); u1f("uGain", gain)
         u1f("uShoulder", SHOULDER); u1f("uContrast", CONTRAST)
         dispatch(W, H)
-        deleteBuffer(acc)
+        deleteBuffer(clean)
         glCheck("demozaik")
 
         // Keskinleştir + döndür

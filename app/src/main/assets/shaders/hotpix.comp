@@ -1,0 +1,37 @@
+// Birleştirilmiş veriyi normalleştirir ve sıcak/ölü pikselleri temizler.
+// Sıcak piksel her karede aynı yerde olduğu için hizalamadan ve birleştirmeden sağ çıkar.
+// Her kanal, aynı renkteki 8 komşusuyla (komşu 2x2 dörtlüler) karşılaştırılır.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) readonly buffer Acc { vec4 acc[]; };
+layout(std430, binding = 4) readonly buffer Wsum { float wsum[]; };
+layout(std430, binding = 5) writeonly buffer Clean { vec4 clean[]; };
+uniform ivec2 uSize;    // gri (dörtlü) boyut
+uniform float uRatio;   // komşuların en büyüğünün kaç katı sıcak sayılır
+uniform float uFloor;   // mutlak eşik (normalleştirilmiş birim)
+
+vec4 at(ivec2 q) {
+    q = clamp(q, ivec2(0), uSize - 1);
+    int i = q.y * uSize.x + q.x;
+    return acc[i] / max(wsum[i], 1.0e-6);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    vec4 v = at(p);
+    vec4 mx = vec4(-1.0e9), mn = vec4(1.0e9), axis = vec4(0.0);
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            vec4 n = at(p + ivec2(dx, dy));
+            mx = max(mx, n); mn = min(mn, n);
+            if (dx == 0 || dy == 0) axis += n;
+        }
+    }
+    axis *= 0.25;
+    bvec4 hot = greaterThan(v, max(mx, vec4(0.0)) * uRatio + uFloor);
+    // Ölü piksel: bütün komşular belirgin parlakken tek başına çok karanlık
+    bvec4 dead = lessThan(v * uRatio + uFloor, mn);
+    v = mix(v, axis, vec4(hot) + vec4(dead));
+    clean[p.y * uSize.x + p.x] = v;
+}

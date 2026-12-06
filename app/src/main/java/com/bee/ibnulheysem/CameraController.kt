@@ -80,7 +80,7 @@ class CameraController(private val context: Context, private val listener: Camer
 
         // Gece modu
         private const val NIGHT_ISO_MAX = 800                 // gerçek (analog) ISO sınırı; üstü dijital
-        private const val NIGHT_MAX_FRAME_NS = 200_000_000L   // elde kare başına en uzun pozlama (1/5 sn)
+        private const val NIGHT_MAX_FRAME_NS = 125_000_000L   // elde kare başına en uzun pozlama (1/8 sn; 1/5 sn bulanık çıktı)
         private const val NIGHT_TOTAL_NS = 3_000_000_000L     // hedef toplam çekim süresi
         private const val NIGHT_MIN_FRAMES = 6
         const val NIGHT_MAX_FRAMES = 15                       // kare başına ~25 MB; GPU belleği sınırı

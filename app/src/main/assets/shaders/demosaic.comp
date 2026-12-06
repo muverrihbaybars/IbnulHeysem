@@ -52,7 +52,16 @@ void main() {
         int hc = uCfa[((x & 1) ^ 1) + 2 * (y & 1)];
         rgb = hc == 0 ? vec3(horiz, C, vert) : vec3(vert, C, horiz);
     }
-    vec3 lin = max(uCcm * max(rgb, vec3(0.0)), vec3(0.0)) * uGain;
+    // Negatifler renk matrisinden sonra, parlaklık korunarak giderilir: renk kanalları tek tek
+    // sıfıra kırpılırsa karanlıkta gürültüsü fazla olan kanal (genelde mavi) baskın çıkar.
+    vec3 lin = uCcm * rgb;
+    float lum = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    if (lum <= 0.0) lin = vec3(0.0);
+    else {
+        float lo = min(lin.r, min(lin.g, lin.b));
+        if (lo < 0.0) lin = vec3(lum) + (lin - vec3(lum)) * (lum / (lum - lo));
+    }
+    lin = max(lin, vec3(0.0)) * uGain;
     vec3 o = vec3(srgb(tone(lin.r)), srgb(tone(lin.g)), srgb(tone(lin.b)));
     o = clamp(o, 0.0, 1.0);
     o = mix(o, o * o * (3.0 - 2.0 * o), uContrast);
