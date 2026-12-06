@@ -110,6 +110,17 @@ class NightJob(
     }
 }
 
+class HdrOutput(val bitmap: Bitmap, val dng: ByteBuffer?, val rawWidth: Int, val rawHeight: Int, val frameCount: Int)
+
+interface HdrCallback {
+    /** Kareler GPU'ya kopyalandı, görüntüler bırakıldı. GPU iş parçacığında çağrılır. */
+    fun onUploaded(job: Shot)
+    /** Gece çekiminde her kare GPU'ya alındıkça. GPU iş parçacığında çağrılır. */
+    fun onFrame(job: Shot, received: Int, expected: Int) {}
+    /** GPU iş parçacığında çağrılır. */
+    fun onDone(job: Shot, output: HdrOutput?, error: Throwable?)
+}
+
 /**
  * HDR+ benzeri çok kareli birleştirme. Bütün ağır iş telefonun GPU'sunda (OpenGL ES 3.1 compute).
  * Algoritma: gri piramit → karo hizalama (4 katman) → piksel düzeyinde sağlam birleştirme →
