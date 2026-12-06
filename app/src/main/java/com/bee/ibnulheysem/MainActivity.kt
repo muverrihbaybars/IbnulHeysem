@@ -172,7 +172,7 @@ class MainActivity : Activity(), CameraListener {
             prefs.edit().putBoolean("raw", controller.rawEnabled).apply()
             toast(when {
                 !controller.rawEnabled -> "Yalnız JPEG"
-                controller.hdrEnabled && btnHdr.isEnabled -> "JPEG + birleştirilmiş RAW (DNG)"
+                controller.hdrEnabled && controller.hdrBlockReason() == null -> "JPEG + birleştirilmiş RAW (DNG)"
                 else -> "JPEG + RAW (DNG)"
             })
         }
@@ -180,6 +180,7 @@ class MainActivity : Activity(), CameraListener {
 
         btnHdr.setOnClickListener {
             if (busy) return@setOnClickListener
+            controller.hdrBlockReason()?.let { toastLong("HDR+ kullanılamıyor: $it"); return@setOnClickListener }
             controller.hdrEnabled = !controller.hdrEnabled
             btnHdr.isSelected = controller.hdrEnabled
             prefs.edit().putBoolean("hdr", controller.hdrEnabled).apply()
@@ -190,6 +191,7 @@ class MainActivity : Activity(), CameraListener {
 
         btnNight.setOnClickListener {
             if (busy) return@setOnClickListener
+            controller.nightBlockReason()?.let { toastLong("Gece modu kullanılamıyor: $it"); return@setOnClickListener }
             controller.nightEnabled = !controller.nightEnabled
             btnNight.isSelected = controller.nightEnabled
             prefs.edit().putBoolean("night", controller.nightEnabled).apply()
@@ -342,11 +344,14 @@ class MainActivity : Activity(), CameraListener {
     // ------------------------------------------------------------------ CameraListener
 
     override fun onCameraReady(info: CameraInfo, rawActive: Boolean, hdrCapable: Boolean, nightCapable: Boolean) {
-        btnNight.isEnabled = nightCapable
+        // Kullanılamayan düğme soluk görünür ama dokunulabilir: dokununca nedeni söyler
+        btnNight.isEnabled = true
+        btnNight.alpha = if (nightCapable) 1f else 0.4f
         btnNight.isSelected = controller.nightEnabled && nightCapable
         btnRaw.isEnabled = rawActive
         btnRaw.isSelected = controller.rawEnabled && rawActive
-        btnHdr.isEnabled = hdrCapable
+        btnHdr.isEnabled = true
+        btnHdr.alpha = if (hdrCapable) 1f else 0.4f
         btnHdr.isSelected = controller.hdrEnabled && hdrCapable
         buildProItems(info)
         hideStatus()
@@ -538,6 +543,7 @@ class MainActivity : Activity(), CameraListener {
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    private fun toastLong(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 
     private fun loadLatestThumb() {
         Thread {

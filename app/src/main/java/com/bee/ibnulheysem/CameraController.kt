@@ -255,6 +255,7 @@ class CameraController(private val context: Context, private val listener: Camer
                     val rawOk = rawInSession
                     val hdrOk = hdrCapable(ci)
                     val nightOk = nightCapable(ci)
+                    saveGpuReport()
                     main.post { listener.onCameraReady(ci, rawOk, hdrOk, nightOk) }
                 }
 
@@ -284,7 +285,38 @@ class CameraController(private val context: Context, private val listener: Camer
 
     /** Gece modu: art arda manuel pozlamalı RAW kareler (ISO ve enstantane elle verilebilmeli). */
     private fun nightCapable(ci: CameraInfo) =
-        rawInSession && ci.fullOrBetter && ci.manualSensor && processor.initError.let { it == null || it == "" }
+        rawInSession && ci.fullOrBetter && ci.manualSensor && processor.initError.let { it == null || it == "" } &&
+            processor.nightError == null
+
+    /** HDR+ şu an kullanılamıyorsa nedeni (düğmeye dokununca gösterilir). */
+    fun hdrBlockReason(): String? {
+        val ci = info ?: return "Kamera henüz açılmadı"
+        return commonBlockReason(ci) ?: if (hdrBroken) "Bu kamerada sürekli RAW akışı çalışmadı" else null
+    }
+
+    /** Gece modu şu an kullanılamıyorsa nedeni. */
+    fun nightBlockReason(): String? {
+        val ci = info ?: return "Kamera henüz açılmadı"
+        return commonBlockReason(ci)
+            ?: (if (!ci.manualSensor) "Bu kamerada elle ISO/enstantane verilemiyor" else null)
+            ?: processor.nightError
+    }
+
+    private fun commonBlockReason(ci: CameraInfo): String? = when {
+        processor.initError.let { it != null && it != "" } -> processor.initError
+        !ci.fullOrBetter -> "Bu kamera (ID ${ci.id}) FULL seviyede değil, çok kareli çekim kapalı"
+        !rawInSession -> if (rawReader == null) "Bu kamera RAW vermiyor" else "RAW oturumu açılamadı (kamera RAW ile oturum kurmayı reddetti)"
+        else -> null
+    }
+
+    /** GPU raporu varsa bir kez İndirilenler'e yazar. */
+    private var gpuReportSaved = false
+    private fun saveGpuReport() {
+        val r = processor.gpuReport ?: return
+        if (gpuReportSaved) return
+        gpuReportSaved = true
+        try { PhotoSaver.saveText(context.contentResolver, "gpu_hata.txt", r) } catch (e: Exception) { Log.e(TAG, "gpu raporu", e) }
+    }
 
     /** HDR+ için RAW akışı şu an açık olmalı mı? */
     private fun wantRing(ci: CameraInfo): Boolean {

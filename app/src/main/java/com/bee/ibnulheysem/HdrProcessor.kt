@@ -150,6 +150,7 @@ class HdrProcessor(private val context: Context) {
         const val CONTRAST = 0.2f
         const val SHARPEN = 0.5f
 
+        private val NIGHT_SHADERS = setOf("clear", "wiener", "sharp")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
             "dng", "prep", "demosaic", "output")
 
@@ -177,11 +178,19 @@ class HdrProcessor(private val context: Context) {
         private set
     @Volatile var busy = false
         private set
+    /** Gece modu shader'larından biri derlenemediyse hata metni. */
+    @Volatile var nightError: String? = null
+        private set
+    /** GPU sorununda telefona kaydedilecek ayrıntılı rapor (yoksa null). */
+    @Volatile var gpuReport: String? = null
+        private set
+    private var gpuInfo = ""
 
     init {
         handler.post {
-            initError = try { initGl(); "" } catch (t: Throwable) {
+            initError = try { initGl() } catch (t: Throwable) {
                 Log.e(TAG, "GPU başlatılamadı", t)
+                gpuReport = "GPU başlatılamadı\n$gpuInfo\n${Log.getStackTraceString(t)}"
                 "GPU başlatılamadı: ${t.message}"
             }
         }
@@ -231,7 +240,8 @@ class HdrProcessor(private val context: Context) {
 
     // ------------------------------------------------------------------ EGL / derleme
 
-    private fun initGl() {
+    /** "" döner (hazır) ya da HDR+ çekirdeğinin neden çalışamayacağını. */
+    private fun initGl(): String {
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val ver = IntArray(2)
         check(EGL14.eglInitialize(display, ver, 0, ver, 1)) { "eglInitialize" }
@@ -253,17 +263,36 @@ class HdrProcessor(private val context: Context) {
         val major = IntArray(1); val minor = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_MAJOR_VERSION, major, 0)
         GLES30.glGetIntegerv(GLES30.GL_MINOR_VERSION, minor, 0)
+        gpuInfo = "${GLES20.glGetString(GLES20.GL_RENDERER)} / ${GLES20.glGetString(GLES20.GL_VERSION)}"
         check(major[0] > 3 || (major[0] == 3 && minor[0] >= 1)) { "OpenGL ES ${major[0]}.${minor[0]} (3.1 gerekli)" }
         val ssbo = LongArray(1)
         GLES30.glGetInteger64v(GLES31.GL_MAX_SHADER_STORAGE_BLOCK_SIZE, ssbo, 0)
         maxSsbo = ssbo[0]
 
         val common = context.assets.open("shaders/common.glsl").bufferedReader().readText()
+        // Her shader ayrı derlenir: gece shader'ı bozuksa HDR+ yine çalışsın
+        val errors = LinkedHashMap<String, String>()
         for (name in SHADERS) {
-            val body = context.assets.open("shaders/$name.comp").bufferedReader().readText()
-            programs[name] = compile(name, "#version 310 es\nprecision highp float;\nprecision highp int;\n$common\n$body")
+            try {
+                val body = context.assets.open("shaders/$name.comp").bufferedReader().readText()
+                programs[name] = compile(name, "#version 310 es\nprecision highp float;\nprecision highp int;\n$common\n$body")
+            } catch (t: Throwable) {
+                Log.e(TAG, "$name derlenemedi", t)
+                errors[name] = t.message ?: t.toString()
+            }
         }
-        Log.i(TAG, "GPU hazır: ${GLES20.glGetString(GLES20.GL_RENDERER)}, SSBO maks ${maxSsbo / 1048576} MB")
+        Log.i(TAG, "GPU: $gpuInfo, SSBO maks ${maxSsbo / 1048576} MB, hatalı shader: ${errors.keys}")
+        if (errors.isEmpty()) return ""
+        gpuReport = buildString {
+            appendLine("İbnü'l Heysem GPU shader raporu")
+            appendLine("GPU: $gpuInfo, SSBO maks ${maxSsbo / 1048576} MB")
+            errors.forEach { (k, v) -> appendLine(); appendLine("== $k"); appendLine(v) }
+        }
+        val core = errors.keys.filter { it !in NIGHT_SHADERS }
+        if (errors.keys.any { it in NIGHT_SHADERS }) {
+            nightError = "Gece modu shader'ı derlenemedi (${errors.keys.filter { it in NIGHT_SHADERS }.joinToString()})"
+        }
+        return if (core.isEmpty()) "" else "GPU shader'ı derlenemedi (${core.joinToString()})"
     }
 
     private fun compile(name: String, src: String): Int {
