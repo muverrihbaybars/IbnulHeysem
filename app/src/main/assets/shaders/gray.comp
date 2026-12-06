@@ -8,7 +8,7 @@ uniform vec4 uBlack;     // 2x2 konum sırasıyla siyah seviye
 uniform float uInvRange; // 1 / (beyaz - siyah)
 uniform float uExpScale; // pozlamayı referansa eşitleme çarpanı
 
-float rawAt(int x, int y) { int i = y * uStride + x; return rawPx(i, raw[i >> 1]); }
+float rawAt(int x, int y) { int i = y * uStride + x; uint w = raw[i >> 1]; return rawPx(i, w); }
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);

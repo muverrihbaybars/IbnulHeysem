@@ -17,7 +17,7 @@ uniform int uTile;
 uniform vec2 uNoise;     // gürültü modeli: varyans = S*x + O
 uniform vec2 uThresh;    // fark/sigma için tam ağırlık ve sıfır ağırlık eşikleri
 
-float rawAt(int x, int y) { int i = y * uStride + x; return rawPx(i, raw[i >> 1]); }
+float rawAt(int x, int y) { int i = y * uStride + x; uint w = raw[i >> 1]; return rawPx(i, w); }
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);

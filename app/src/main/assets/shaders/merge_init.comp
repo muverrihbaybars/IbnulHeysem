@@ -8,7 +8,7 @@ uniform int uStride;
 uniform vec4 uBlack;
 uniform float uInvRange;
 
-float rawAt(int x, int y) { int i = y * uStride + x; return rawPx(i, raw[i >> 1]); }
+float rawAt(int x, int y) { int i = y * uStride + x; uint w = raw[i >> 1]; return rawPx(i, w); }
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
