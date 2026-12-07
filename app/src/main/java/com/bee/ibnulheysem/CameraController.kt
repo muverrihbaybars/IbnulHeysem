@@ -64,7 +64,7 @@ interface CameraListener {
     fun onRawSaved(ok: Boolean)
     fun onProcessing(label: String, frames: Int)
     /** Gece çekimi başladı: [frames] kare, kare başına [exposureNs], toplam yaklaşık [totalMs]. */
-    fun onNightStarted(frames: Int, exposureNs: Long, iso: Int, totalMs: Long)
+    fun onNightStarted(label: String, frames: Int, exposureNs: Long, iso: Int, totalMs: Long)
     fun onNightProgress(received: Int, expected: Int)
     fun onHdrDone(summary: String)
     fun onHdrUnavailable(message: String)
@@ -85,12 +85,9 @@ class CameraController(private val context: Context, private val listener: Camer
         private const val HDR_CLIP_FRACTION = 0.001f
         private const val HDR_DARK_STOPS = 2
 
-        // Gece modu
+        // Gece modu. Kare süresi ve sayısı lense göre LensProfile.kt'de (ana kamera: kare başına en çok
+        // 1/8 sn (1/5 sn bulanık çıktı), toplam 3 sn, 6–10 kare (15 karede GPU belleği yetmedi)).
         private const val NIGHT_ISO_MAX = 800                 // gerçek (analog) ISO sınırı; üstü dijital
-        private const val NIGHT_MAX_FRAME_NS = 125_000_000L   // elde kare başına en uzun pozlama (1/8 sn; 1/5 sn bulanık çıktı)
-        private const val NIGHT_TOTAL_NS = 3_000_000_000L     // hedef toplam çekim süresi
-        private const val NIGHT_MIN_FRAMES = 6
-        const val NIGHT_MAX_FRAMES = 10                       // kare başına ~25 MB; 15 karede telefonda GPU belleği yetmedi (0x505)
         private const val NIGHT_BRIGHTEN = 1.0                // önizleme otomatik pozlamasına göre çarpan (v0.5'te ayarlanacak)
     }
 
@@ -289,7 +286,14 @@ class CameraController(private val context: Context, private val listener: Camer
     }
 
     private fun hdrCapable(ci: CameraInfo) =
-        rawInSession && ci.fullOrBetter && !hdrBroken && processor.initError.let { it == null || it == "" }
+        rawInSession && (ci.fullOrBetter || burstHdr(ci)) && !hdrBroken && processor.initError.let { it == null || it == "" }
+
+    /**
+     * Sürekli RAW akışı olmayan (LIMITED) makroda HDR+: deklanşörle art arda kısa pozlamalı RAW kareler
+     * çekilir, gece hattıyla birleştirilir. Elle ISO/enstantane verilebilmeli ve gece shader'ları çalışmalı.
+     */
+    private fun burstHdr(ci: CameraInfo) =
+        !ci.fullOrBetter && ci.kind == LensKind.MACRO && ci.manualSensor && processor.nightError == null
 
     /** Gece modu: art arda manuel pozlamalı RAW kareler (ISO ve enstantane elle verilebilmeli). */
     private fun nightCapable(ci: CameraInfo) =
@@ -299,7 +303,10 @@ class CameraController(private val context: Context, private val listener: Camer
     /** HDR+ şu an kullanılamıyorsa nedeni (düğmeye dokununca gösterilir). */
     fun hdrBlockReason(): String? {
         val ci = info ?: return "Kamera henüz açılmadı"
-        return commonBlockReason(ci) ?: if (hdrBroken) "Bu kamerada sürekli RAW akışı çalışmadı" else null
+        val burst = burstHdr(ci)
+        return commonBlockReason(ci, burst) ?: if (hdrBroken) {
+            if (burst) "Makroda art arda RAW çekimi çalışmadı" else "Bu kamerada sürekli RAW akışı çalışmadı"
+        } else null
     }
 
     /** Gece modu şu an kullanılamıyorsa nedeni. */
@@ -310,9 +317,9 @@ class CameraController(private val context: Context, private val listener: Camer
             ?: processor.nightError
     }
 
-    private fun commonBlockReason(ci: CameraInfo): String? = when {
+    private fun commonBlockReason(ci: CameraInfo, burstOk: Boolean = false): String? = when {
         processor.initError.let { it != null && it != "" } -> processor.initError
-        !ci.fullOrBetter -> "Bu kamera (ID ${ci.id}) FULL seviyede değil, çok kareli çekim kapalı"
+        !ci.fullOrBetter && !burstOk -> "Bu kamera (ID ${ci.id}) FULL seviyede değil, çok kareli çekim kapalı"
         !rawInSession -> if (rawReader == null) "Bu kamera RAW vermiyor" else "RAW oturumu açılamadı (kamera RAW ile oturum kurmayı reddetti)"
         else -> null
     }
@@ -328,7 +335,7 @@ class CameraController(private val context: Context, private val listener: Camer
 
     /** HDR+ için RAW akışı şu an açık olmalı mı? */
     private fun wantRing(ci: CameraInfo): Boolean {
-        if (nightEnabled || !hdrEnabled || !hdrCapable(ci) || rawPaused) return false
+        if (nightEnabled || !hdrEnabled || !ci.fullOrBetter || !hdrCapable(ci) || rawPaused) return false
         val longManual = settings.manualExposure && ci.manualSensor &&
             (settings.exposureNs ?: 0L) > MAX_PREVIEW_EXPOSURE
         return !longManual
@@ -425,6 +432,9 @@ class CameraController(private val context: Context, private val listener: Camer
         if (!forPreview) {
             if (ci.hqNoiseReduction) b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
             if (ci.hqEdge) b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+            if (ci.hqDistortionCorrection) {
+                b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+            }
             b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
         }
     }
@@ -537,6 +547,10 @@ class CameraController(private val context: Context, private val listener: Camer
             if (nightEnabled && nightCapable(ci)) {
                 if (takeNight(ci)) return@post
                 main.post { listener.onHdrUnavailable("Gece çekimi başlatılamadı, tek kare çekiliyor") }
+            }
+            if (hdrEnabled && burstHdr(ci) && hdrCapable(ci) && !(settings.manualExposure &&
+                    (settings.exposureNs ?: 0L) > MAX_PREVIEW_EXPOSURE)) {
+                if (takeNight(ci, night = false)) return@post
             }
             if (ringMode && takeHdr(ci)) return@post
             if (hdrEnabled && hdrCapable(ci) && ringMode && !hdrWarned) {
@@ -715,10 +729,11 @@ class CameraController(private val context: Context, private val listener: Camer
 
     /**
      * Gece çekimi: önizlemenin otomatik pozlamasından (ISO × süre) toplam ışık hedefi çıkarılır,
-     * kare başına süre 1/5 sn'yi, ISO 800'ü aşmayacak şekilde bölünür. Eksik kalan parlaklık
-     * birleştirmeden sonra (gürültüsü azalmış görüntüde) dijital kazançla tamamlanır.
+     * kare başına süre lensin sınırını (ana kamerada 1/8 sn), ISO 800'ü aşmayacak şekilde bölünür.
+     * Eksik kalan parlaklık birleştirmeden sonra (gürültüsü azalmış görüntüde) dijital kazançla tamamlanır.
+     * [night] = false: makroda HDR+ (aynı yol, önizleme parlaklığında, kısa kareler, gece aydınlatması yok).
      */
-    private fun takeNight(ci: CameraInfo): Boolean {
+    private fun takeNight(ci: CameraInfo, night: Boolean = true): Boolean {
         if (!processor.ready || processor.busy || activeJob != null) return false
         val dev = device ?: return false
         val s = session ?: return false
@@ -732,28 +747,30 @@ class CameraController(private val context: Context, private val listener: Camer
         val expMin = expR?.lower ?: 100_000L
         val expMaxDev = expR?.upper ?: 1_000_000_000L
 
+        val prof = ci.profile
         val iso: Int
         val exp: Long
         val n: Int
         var extraGain = 1.0
-        if (settings.manualExposure) {
+        if (settings.manualExposure && ci.manualSensor) {
             // Pro modda kullanıcının değerleri (sehpada uzun pozlama için)
             iso = (settings.iso ?: lastIso ?: 800).coerceIn(isoMin, isoR?.upper ?: 6400)
             exp = (settings.exposureNs ?: lastExposure ?: 100_000_000L).coerceIn(expMin, expMaxDev)
-            n = (maxOf(NIGHT_TOTAL_NS, exp * 2) / exp).toInt().coerceIn(2, NIGHT_MAX_FRAMES)
+            n = (maxOf(prof.nightTotalNs, exp * 2) / exp).toInt().coerceIn(2, prof.nightMaxFrames)
         } else {
-            val target = (lastIso ?: 800).toDouble() * (lastExposure ?: 66_000_000L).toDouble() * NIGHT_BRIGHTEN
-            val expMax = minOf(NIGHT_MAX_FRAME_NS, expMaxDev)
+            val brighten = if (night) NIGHT_BRIGHTEN else 1.0
+            val target = (lastIso ?: 800).toDouble() * (lastExposure ?: 66_000_000L).toDouble() * brighten
+            val expMax = minOf(prof.maxFrameNs(ci.ois), expMaxDev)
             exp = (target / isoMin).toLong().coerceIn(expMin, expMax)
             iso = Math.round(target / exp).toInt().coerceIn(isoMin, isoMax)
             extraGain = (target / (iso.toDouble() * exp)).coerceIn(1.0, 8.0)
-            n = (NIGHT_TOTAL_NS / exp).toInt().coerceIn(NIGHT_MIN_FRAMES, NIGHT_MAX_FRAMES)
+            n = (prof.nightTotalNs / exp).toInt().coerceIn(prof.nightMinFrames, prof.nightMaxFrames)
         }
 
         val base = "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val frameMs = maxOf(exp / 1_000_000L, 33L)
         val job = NightJob(ci, jpegOrientation(ci), base, rawEnabled, n, extraGain.toFloat(),
-            timeoutMs = n * frameMs + 6000L, startMs = SystemClock.elapsedRealtime())
+            timeoutMs = n * frameMs + 6000L, startMs = SystemClock.elapsedRealtime(), night = night)
 
         try {
             val reqs = (0 until n).map {
@@ -801,7 +818,7 @@ class CameraController(private val context: Context, private val listener: Camer
         val totalMs = n * frameMs
         main.post {
             listener.onCaptureStarted(0L)
-            listener.onNightStarted(n, exp, iso, totalMs)
+            listener.onNightStarted(job.label, n, exp, iso, totalMs)
         }
         return true
     }
@@ -856,6 +873,10 @@ class CameraController(private val context: Context, private val listener: Camer
         override fun onDone(job: Shot, output: HdrOutput?, error: Throwable?) {
             saver.execute {
                 if (output == null) {
+                    if (job is NightJob && !job.night) {
+                        // Makroda art arda çekim çalışmadı: bu oturumda tek kareye dön
+                        handler?.post { if (info === job.info) hdrBroken = true }
+                    }
                     val log = PhotoSaver.saveText(context.contentResolver, "hata_${job.baseName}.txt", errorReport(job, error))
                     val msg = "${job.label} hatası: ${error?.message ?: "bilinmiyor"}" +
                         if (log != null) " (ayrıntı: İndirilenler/IbnulHeysem)" else ""
@@ -878,6 +899,7 @@ class CameraController(private val context: Context, private val listener: Camer
                 val secs = (SystemClock.elapsedRealtime() - job.startMs) / 1000.0
                 val summary = String.format(Locale("tr"), "%s %d kare · %.1f sn", job.label, output.frameCount, secs) +
                     (if ((job as? HdrJob)?.darkUsed == true) " · parlak bölge kurtarıldı" else "") +
+                    (if (job.distortionFixed && job.info.kind != LensKind.MAIN) " · bozulma düzeltildi" else "") +
                     (job.note?.let { " · $it" } ?: "")
                 main.post {
                     listener.onPhotoSaved(uri, err)

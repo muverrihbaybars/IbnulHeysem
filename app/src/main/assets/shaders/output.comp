@@ -1,4 +1,5 @@
-// Keskinleştirme (bulanıklık maskesi) ve döndürme; RGBA8 olarak SSBO'ya yazar.
+// Lens bozulma düzeltmesi (isteğe bağlı), keskinleştirme (bulanıklık maskesi) ve döndürme;
+// RGBA8 olarak SSBO'ya yazar.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(rgba8, binding = 0) readonly uniform highp image2D src;
 layout(std430, binding = 5) writeonly buffer Out { uint outPix[]; };
@@ -6,8 +7,34 @@ uniform ivec2 uSrcSize;
 uniform ivec2 uOutSize;
 uniform int uRot;       // saat yönünde 0/90/180/270
 uniform float uSharp;
+// Bozulma (Camera2 LENS_DISTORTION): uK = (k1, k2, k3, ölçek), uP = (k4, k5)
+uniform int uDistort;
+uniform vec4 uK;
+uniform vec2 uP;
+uniform vec2 uCenter;   // optik merkez (piksel)
+uniform vec2 uNormInv;  // 1 / normalleştirme yarıçapı
 
 vec3 L(ivec2 s) { return imageLoad(src, clamp(s, ivec2(0), uSrcSize - 1)).rgb; }
+
+// Bilineer örnek (piksel merkezleri tam sayılarda)
+vec3 B(vec2 p) {
+    vec2 f = floor(p);
+    vec2 t = p - f;
+    ivec2 i = ivec2(f);
+    vec3 a = mix(L(i), L(i + ivec2(1, 0)), t.x);
+    vec3 b = mix(L(i + ivec2(0, 1)), L(i + ivec2(1, 1)), t.x);
+    return mix(a, b, t.y);
+}
+
+// Düzeltilmiş görüntüdeki nokta → girdideki nokta
+vec2 undistort(vec2 p) {
+    vec2 xi = (p - uCenter) * uNormInv * uK.w;
+    float r2 = dot(xi, xi);
+    float rad = 1.0 + uK.x * r2 + uK.y * r2 * r2 + uK.z * r2 * r2 * r2;
+    vec2 xc = xi * rad + vec2(uP.x * 2.0 * xi.x * xi.y + uP.y * (r2 + 2.0 * xi.x * xi.x),
+                              uP.y * 2.0 * xi.x * xi.y + uP.x * (r2 + 2.0 * xi.y * xi.y));
+    return xc / uNormInv + uCenter;
+}
 
 void main() {
     ivec2 o = ivec2(gl_GlobalInvocationID.xy);
@@ -17,10 +44,24 @@ void main() {
     else if (uRot == 180) s = ivec2(uSrcSize.x - 1 - o.x, uSrcSize.y - 1 - o.y);
     else if (uRot == 270) s = ivec2(uSrcSize.x - 1 - o.y, o.x);
     else s = o;
-    vec3 c = L(s);
-    vec3 blur = (4.0 * c
-        + 2.0 * (L(s + ivec2(1, 0)) + L(s - ivec2(1, 0)) + L(s + ivec2(0, 1)) + L(s - ivec2(0, 1)))
-        + L(s + ivec2(1, 1)) + L(s + ivec2(-1, 1)) + L(s + ivec2(1, -1)) + L(s + ivec2(-1, -1))) / 16.0;
+    vec3 c;
+    vec3 blur;
+    if (uDistort == 0) {
+        c = L(s);
+        blur = (4.0 * c
+            + 2.0 * (L(s + ivec2(1, 0)) + L(s - ivec2(1, 0)) + L(s + ivec2(0, 1)) + L(s - ivec2(0, 1)))
+            + L(s + ivec2(1, 1)) + L(s + ivec2(-1, 1)) + L(s + ivec2(1, -1)) + L(s + ivec2(-1, -1))) / 16.0;
+    } else {
+        // Komşular girdide yerel eksenler boyunca (1 piksel adım) örneklenir; bozulma yavaş değiştiği
+        // için eksenler yaklaşık olarak yalnız ölçeklenir.
+        vec2 p = undistort(vec2(s));
+        vec2 dx = undistort(vec2(s) + vec2(1.0, 0.0)) - p;
+        vec2 dy = undistort(vec2(s) + vec2(0.0, 1.0)) - p;
+        c = B(p);
+        blur = (4.0 * c
+            + 2.0 * (B(p + dx) + B(p - dx) + B(p + dy) + B(p - dy))
+            + B(p + dx + dy) + B(p - dx + dy) + B(p + dx - dy) + B(p - dx - dy)) / 16.0;
+    }
     vec3 v = clamp(c + uSharp * (c - blur), 0.0, 1.0);
     outPix[o.y * uOutSize.x + o.x] = packUnorm4x8(vec4(v, 1.0));
 }

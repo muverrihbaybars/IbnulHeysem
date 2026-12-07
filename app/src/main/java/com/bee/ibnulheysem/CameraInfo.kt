@@ -67,6 +67,35 @@ class CameraInfo(val id: String, val chars: CameraCharacteristics) {
     val fullOrBetter: Boolean = hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
         hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3
 
+    /** 35 mm eşdeğer odak uzaklığı (sensör boyutu bilinmiyorsa null). */
+    val equivFocal: Float? = run {
+        val f = focalLength ?: return@run null
+        val p = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return@run null
+        val diag = kotlin.math.sqrt(p.width * p.width + p.height * p.height)
+        if (diag <= 0f) null else f * 43.27f / diag
+    }
+
+    /** Lens türü: işleme ayarları ([LensProfile]) buna göre seçilir. */
+    val kind: LensKind = when {
+        isFront -> LensKind.FRONT
+        !fullOrBetter -> LensKind.MACRO                     // bu telefonda yalnız makro LIMITED
+        (equivFocal ?: 24f) < 19f -> LensKind.WIDE
+        else -> LensKind.MAIN
+    }
+
+    val profile: LensProfile get() = LensProfile.of(kind)
+
+    /** Lensin geometrik bozulma katsayıları [k1, k2, k3, k4(p1), k5(p2)] (yoksa null). */
+    val distortion: FloatArray? = chars.get(CameraCharacteristics.LENS_DISTORTION)?.takeIf { it.size >= 5 }
+
+    /** Optik merkez [cx, cy] (ön düzeltme etkin alanına göre, piksel) ve o alanın boyutu. */
+    val intrinsics: FloatArray? = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)?.takeIf { it.size >= 5 }
+    val preCorrectionArray: Rect? = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+    val pixelArray: Size? = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+
+    val hqDistortionCorrection: Boolean = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)
+        ?.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY) == true
+
     private val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         ?: throw IllegalStateException("Kamera $id akış yapılandırması vermiyor")
 

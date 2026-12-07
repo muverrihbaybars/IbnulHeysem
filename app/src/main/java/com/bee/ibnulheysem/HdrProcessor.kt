@@ -42,6 +42,8 @@ abstract class Shot(
     @Volatile var mergedCount = 0
     /** İşlemede olağan dışı bir durum (ör. GPU belleği doldu, daha az kareyle devam edildi). */
     @Volatile var note: String? = null
+    /** Bitirmede lens bozulması düzeltildi. */
+    @Volatile var distortionFixed = false
     abstract val label: String
     /** Görüntüleri bırakır (kamera kapanırken). */
     abstract fun releaseImages()
@@ -110,8 +112,8 @@ class HdrJob(
 }
 
 /**
- * Gece çekimi. Kareler kamera tarafından geldikçe [queue]'ya konur; GPU iş parçacığı her kareyi
- * gelir gelmez kopyalayıp kamera tamponunu geri verir (15 kare kamera tamponuna sığmaz).
+ * Gece çekimi (ya da makroda art arda çekim, [night] = false). Kareler kamera tarafından geldikçe
+ * [queue]'ya konur; GPU iş parçacığı her kareyi gelir gelmez kopyalayıp kamera tamponunu geri verir.
  */
 class NightJob(
     info: CameraInfo,
@@ -122,6 +124,7 @@ class NightJob(
     val extraGain: Float,
     val timeoutMs: Long,
     startMs: Long,
+    val night: Boolean = true,
 ) : Shot(info, rotation, baseName, saveDng, startMs) {
     val queue = java.util.concurrent.LinkedBlockingQueue<RawFrame>()
     val failed = java.util.concurrent.atomic.AtomicInteger(0)
@@ -129,7 +132,7 @@ class NightJob(
     @Volatile var captureEnded = false
     private val lock = Object()
     private var cancelled = false
-    override val label get() = "Gece"
+    override val label get() = if (night) "Gece" else "${info.kind.label} HDR+"
 
     val isCancelled get() = synchronized(lock) { cancelled }
 
@@ -189,11 +192,14 @@ class HdrProcessor(private val context: Context) {
         private const val NIGHT_CANDIDATES = 4
         private const val NIGHT_RESIDENT = 4
 
-        // Bitirme (v0.5'te Bee'nin çekimleriyle ayarlanacak)
+        // Bitirme (v0.5'te Bee'nin çekimleriyle ayarlanacak). Lense göre değişenler (keskinlik,
+        // kontrast, doygunluk, ton eşleme gölge açma, gece kare süresi) LensProfile.kt'de.
         const val BASE_GAIN = 1.15f
         const val SHOULDER = 0.6f
-        const val CONTRAST = 0.2f
-        const val SHARPEN = 0.5f
+
+        // Lens bozulma düzeltmesi: köşeler çerçeve dışına taşarsa görüntü en çok bu kadar kırpılır
+        // (fazlası gerekiyorsa katsayılar şüpheli sayılır, düzeltme yapılmaz).
+        const val DISTORT_MIN_SCALE = 0.85f
 
         // Sıcak piksel temizliği: aynı renkteki 8 komşunun en büyüğünün HOT_RATIO katı + HOT_FLOOR'dan
         // parlak piksel, 4 yakın komşusunun ortalamasıyla değiştirilir (birim: beyaz seviye = 1).
@@ -209,12 +215,11 @@ class HdrProcessor(private val context: Context) {
         // Yerel ton eşleme (v0.4): üç sanal pozlamanın Laplace piramidinde birleştirilmesi (Mertens).
         // Kısa pozlama parlak bölgeleri, uzun pozlama gölgeleri taşır; orta tonlar az değişir.
         const val LTM_SHORT = 0.25f        // kısa pozlama çarpanı (-2 EV; 1/8'de pencere grileşti, kenarda hale arttı)
-        const val LTM_LONG = 4f            // uzun pozlama çarpanı (gölgeler en çok +2 EV)
-        const val LTM_LONG_NIGHT = 2f      // gece: gölgedeki gürültü fazla açılmasın
+        // Uzun pozlama çarpanı lense göre (LensProfile.ltmLong, ana kamerada 4 = gölgeler en çok +2 EV;
+        // gecede ltmLongNight = 2: gölgedeki gürültü fazla açılmasın)
         const val LTM_SIGMA = 0.2f         // iyi pozlanmışlık genişliği
         const val LTM_STRENGTH = 1f        // 0: kapalı, 1: tam
         const val LTM_LEVELS = 6           // piramit katmanı (en kaba ~1/32; fazlası pencere kenarında hale)
-        const val SATURATION = 1.1f        // gölgeler açılınca soluklaşan renge hafif destek
 
         private val NIGHT_SHADERS = setOf("clear", "wiener", "sharp")
         /** Derlenemezse yalnız ilgili özellik kapanır (çekim yine çalışır). */
@@ -923,7 +928,9 @@ class HdrProcessor(private val context: Context) {
 
         // Yerel ton eşleme: yarım çözünürlüklü kazanç haritası (olmazsa 1x1, değer 1)
         val tLtm = SystemClock.elapsedRealtime()
-        val exps = floatArrayOf(LTM_SHORT, 1f, if (wiener) LTM_LONG_NIGHT else LTM_LONG)
+        val prof = info.profile
+        val isNight = (job as? NightJob)?.night == true
+        val exps = floatArrayOf(LTM_SHORT, 1f, if (isNight) prof.ltmLongNight else prof.ltmLong)
         val gainMap = localToneMap(clean, qw, qh, cfa, ccm, gain, exps)
             ?: Triple(constTexture(1f), 1, 1).also { if (job.note == null) job.note = "yerel ton eşleme atlandı" }
         val tLtmEnd = SystemClock.elapsedRealtime()
@@ -933,21 +940,29 @@ class HdrProcessor(private val context: Context) {
         bindSsbo(3, clean); bindImage(0, rgb, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA8)
         bindSampler(0, gainMap.first)
         u2i("uSize", W, H); u4i("uCfa", cfa); uMat3RowMajor("uCcm", ccm); u1f("uGain", gain)
-        u1f("uShoulder", SHOULDER); u1f("uContrast", CONTRAST); u1f("uSat", SATURATION)
+        u1f("uShoulder", SHOULDER); u1f("uContrast", prof.contrast); u1f("uSat", prof.saturation)
         u2i("uGainSize", gainMap.second, gainMap.third)
         dispatch(W, H)
         deleteBuffer(clean)
         deleteTexture(gainMap.first)
         glCheck("demozaik")
 
-        // Keskinleştir + döndür
+        // Lens bozulması + keskinleştir + döndür
         val rot = job.rotation
         val ow = if (rot == 90 || rot == 270) H else W
         val oh = if (rot == 90 || rot == 270) W else H
+        val dist = if (prof.correctDistortion) Distortion.forFrame(info, refRes, W, H, DISTORT_MIN_SCALE) else null
+        if (dist != null) job.distortionFixed = true
         val out = newBuffer(ow.toLong() * oh * 4)
         use("output")
         bindImage(0, rgb, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8); bindSsbo(5, out)
-        u2i("uSrcSize", W, H); u2i("uOutSize", ow, oh); u1i("uRot", rot); u1f("uSharp", SHARPEN)
+        u2i("uSrcSize", W, H); u2i("uOutSize", ow, oh); u1i("uRot", rot); u1f("uSharp", prof.sharpen)
+        u1i("uDistort", if (dist != null) 1 else 0)
+        if (dist != null) {
+            u4f("uK", floatArrayOf(dist.k[0], dist.k[1], dist.k[2], dist.scale))
+            u2f("uP", dist.k[3], dist.k[4])
+            u2f("uCenter", dist.cx, dist.cy); u2f("uNormInv", 1f / dist.nx, 1f / dist.ny)
+        }
         dispatch(ow, oh)
         glCheck("çıktı")
         val bmp = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)

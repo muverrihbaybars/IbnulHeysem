@@ -409,12 +409,15 @@ class MainActivity : Activity(), CameraListener {
         showStatus("$label işleniyor · $frames kare")
     }
 
-    override fun onNightStarted(frames: Int, exposureNs: Long, iso: Int, totalMs: Long) {
-        showStatus("Gece · $frames × ${formatShutter(exposureNs / 1e9)} · ISO $iso · telefonu sabit tutun")
+    private var burstLabel = "Gece"
+
+    override fun onNightStarted(label: String, frames: Int, exposureNs: Long, iso: Int, totalMs: Long) {
+        burstLabel = label
+        showStatus("$label · $frames × ${formatShutter(exposureNs / 1e9)} · ISO $iso · telefonu sabit tutun")
     }
 
     override fun onNightProgress(received: Int, expected: Int) {
-        showStatus("Gece · $received/$expected kare · telefonu sabit tutun")
+        showStatus("$burstLabel · $received/$expected kare · telefonu sabit tutun")
     }
 
     private val hideSummary = Runnable { hideStatus() }
