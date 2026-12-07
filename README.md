@@ -55,6 +55,27 @@ başında `HDR_CLIP_LEVEL`, `HDR_CLIP_FRACTION`, `HDR_DARK_STOPS`.
 Sentetik sınama (pencere kırpmanın 4 katına kadar parlak): pencere hatası 1,41 → 0,013; pencerede
 beyaza kırpılan piksel %98 → %0; gölge 0,13 → 0,23; orta ton 0,46 → 0,45; pencere kenarında hale ~%2.
 
+## Uzaysal gürültü azaltma (v0.6)
+
+Birleştirmeden sonra kalan gürültü tek kare içinde temizlenir (sıcak piksel temizliğinden hemen sonra,
+Bayer verisinde, beyaz denge ve demozaikten önce). Beklenen gürültü sensörün gürültü profilinden ve
+birleştirilen kare sayısından hesaplanır; aydınlık HDR+ çekiminde az, karanlık gece çekiminde çok temizlik
+kendiliğinden olur.
+
+1. `dn_prep.comp`: dörtlüler parlaklık (Y) + renk farkı (R-G, B-G) + yeşil farkına çevrilir.
+2. `dn_luma.comp`: parlaklıkta yerel benzerlik ortalaması (7x7 alanda 3x3 yamalar). Gürültünün %25'i
+   doğal doku için geri bırakılır.
+3. `dn_chroma.comp`: renk farkları geniş alanda (±12 dörtlü) ortalanır; parlaklık ya da renk kenarı
+   olan yerde ağırlık düşer, renk taşmaz. Sonra Bayer'e geri dönülür.
+
+Ayarlar `HdrProcessor.kt` başında `DN_*`, lense göre güç `LensProfile.denoise` (geniş açıda 1,2).
+Shader derlenemezse ya da GPU belleği yetmezse adım atlanır, özet satırında "gürültü azaltma atlandı" yazar.
+
+Sentetik sınama (ISO 800; 8 kare / gece 6 kare / tek kare): düz yüzeyde parlaklık gürültüsü 3 kat,
+renk gürültüsü 11 kat az; ortalama parlaklık değişmiyor (%0,4'ten az); %10 karşıtlıklı ince desen
+8 karede tam, gecede %92, tek karede %80–86 korunuyor; ince kırmızı çizgilerin rengi tam korunuyor.
+Karanlıkta parlaklığı aynı, yalnız rengi değişen ince desen (%50 civarı) zayıflıyor.
+
 ## Derleme
 
 `main` dalına her gönderimde GitHub Actions APK'yı derler ve **Releases** sayfasına koyar.
@@ -68,3 +89,4 @@ Sürüm numarası `gradle.properties` içindeki `appVersionPrefix` + derleme num
 - **v0.3** Gece modu
 - **v0.4** HDR ve ton ayarı
 - **v0.5** Ayar turları
+- **v0.6** Uzaysal gürültü azaltma

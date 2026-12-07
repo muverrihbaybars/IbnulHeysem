@@ -1,0 +1,59 @@
+// Uzaysal gürültü azaltma, 3/3: renk gürültüsü ve Bayer'e geri dönüş.
+// Renk gürültüsü düşük frekanslıdır (lekeler), bu yüzden geniş bir alanda (9x9 seyrek örnek, örnekler
+// arası uStep dörtlü) ortalanır. Renk taşmasın diye ağırlık hem parlaklık farkına (temizlenmiş Y) hem
+// renk farkına göre düşer: farklı parlaklıktaki ya da belirgin farklı renkteki komşu sayılmaz.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) readonly buffer Src { vec4 src[]; };     // Y (temiz), Cr, Cb, Gd
+layout(std430, binding = 4) readonly buffer Wsum { float wsum[]; };
+layout(std430, binding = 5) writeonly buffer Dst { vec4 dst[]; };    // Bayer dörtlüleri
+uniform ivec2 uSize;
+uniform ivec4 uCfa;
+uniform vec2 uNoise;
+uniform float uNeff;
+uniform float uChroma;  // renk benzerliği eşiği (renk gürültüsü sigmasının katı)
+uniform int uStep;      // örnekler arası (dörtlü); uzaysal sigma 2 örnek
+uniform float uGuide;   // parlaklık benzerliği eşiği (parlaklık gürültüsü sigmasının katı)
+
+vec4 at(ivec2 q) {
+    q = clamp(q, ivec2(0), uSize - 1);
+    return src[q.y * uSize.x + q.x];
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    int i = p.y * uSize.x + p.x;
+    vec4 c = at(p);
+    float neff = uNeff > 0.0 ? uNeff : max(wsum[i], 1.0);
+    float g = max(c.x - 0.25 * (c.y + c.z), 0.0);
+    float r = max(g + c.y, 0.0);
+    float b = max(g + c.z, 0.0);
+    float S = uNoise.x, O = uNoise.y;
+    float varY = max((S * max(c.x, 0.0) + O) * 0.25 / neff, 1.0e-12);
+    // Cr = R - G: var = vR + vG/2 (G iki yeşilin ortalaması); Cb benzer
+    float varC = max((S * (0.5 * (r + b) + 0.5 * g) + 1.5 * O) / neff, 1.0e-12);
+    float invY = 1.0 / (2.0 * uGuide * uGuide * varY);
+    float invC = 1.0 / (2.0 * uChroma * uChroma * varC);
+
+    vec2 sum = vec2(0.0);
+    float ws = 0.0;
+    for (int dy = -4; dy <= 4; dy++) {
+        for (int dx = -4; dx <= 4; dx++) {
+            vec4 n = at(p + uStep * ivec2(dx, dy));
+            float dyl = n.x - c.x;
+            vec2 dc = n.yz - c.yz;
+            float w = exp(-float(dx * dx + dy * dy) * 0.125           // uzaysal, sigma 2 örnek
+                          - dyl * dyl * invY
+                          - 0.5 * dot(dc, dc) * invC);
+            sum += w * n.yz;
+            ws += w;
+        }
+    }
+    vec2 ch = sum / ws;
+
+    float G = c.x - 0.25 * (ch.x + ch.y);
+    vec4 col = vec4(G + ch.x, G + c.w, G - c.w, G + ch.y); // R, G1, G2, B
+    vec4 o;
+    for (int k = 0; k < 4; k++) o[k] = col[uCfa[k]];
+    dst[i] = o;
+}

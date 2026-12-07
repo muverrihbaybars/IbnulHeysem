@@ -221,11 +221,26 @@ class HdrProcessor(private val context: Context) {
         const val LTM_STRENGTH = 1f        // 0: kapalı, 1: tam
         const val LTM_LEVELS = 6           // piramit katmanı (en kaba ~1/32; fazlası pencere kenarında hale)
 
+        // Uzaysal gürültü azaltma (v0.6): birleştirilmiş Bayer verisinde, sıcak piksel temizliğinden sonra.
+        // Beklenen gürültü sensörün gürültü profilinden ve birleştirilen kare sayısından hesaplanır.
+        // Sentetik sınama (ISO 800; 8 kare, gece 6 kare, tek kare): düz yüzeyde parlaklık gürültüsü 3 kat,
+        // renk gürültüsü 11 kat az; %10 karşıtlıklı desen 8 karede tam, tek karede %80–86 korunuyor.
+        const val DN_LUMA_H = 1.0f         // parlaklık süzme gücü (lense göre LensProfile.denoise ile çarpılır)
+        const val DN_RADIUS = 3            // benzerlik arama yarıçapı (dörtlü; 2 → %40 hızlı, ~%10 az temizlik)
+        const val DN_KEEP = 0.25f          // parlaklık gürültüsünün geri bırakılan payı (0: pürüzsüz, "plastik")
+        const val DN_CHROMA = 1.0f         // renk benzerliği eşiği; düşük: ince renk ayrıntısı korunur
+        const val DN_CHROMA_STEP = 3       // renk süzgecinde örnekler arası (dörtlü); 9x9 örnek, ±12 dörtlü
+        const val DN_GUIDE = 2f            // renk süzgecinde parlaklık kenarı eşiği (renk taşmasın)
+        /** Wiener birleştirmede piksel başına ağırlık yok; etkin kare sayısı ≈ bu pay × kare sayısı. */
+        const val DN_WIENER_EFF = 0.7f
+
         private val NIGHT_SHADERS = setOf("clear", "wiener", "sharp")
+        private val DENOISE_SHADERS = setOf("dn_prep", "dn_luma", "dn_chroma")
         /** Derlenemezse yalnız ilgili özellik kapanır (çekim yine çalışır). */
-        private val OPTIONAL_SHADERS = NIGHT_SHADERS + setOf("hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
+        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + setOf("hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
-            "dng", "hotpix", "prep", "demosaic", "output", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
+            "dng", "hotpix", "prep", "demosaic", "output", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up",
+            "dn_prep", "dn_luma", "dn_chroma")
 
         // Sensör renk düzeni → 2x2 konumdaki rengin sırası (0 R, 1 G_çift, 2 G_tek, 3 B)
         fun cfaColors(arrangement: Int): IntArray = when (arrangement) {
@@ -899,19 +914,29 @@ class HdrProcessor(private val context: Context) {
         }
 
         // Gölgeleme + beyaz denge
-        val cfa = cfaColors(info.chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0)
         val wb = refRes.get(CaptureResult.COLOR_CORRECTION_GAINS)
             ?.let { floatArrayOf(it.red, it.greenEven, it.greenOdd, it.blue) } ?: floatArrayOf(2f, 1f, 1f, 1.8f)
         val shading = shadingTexture(refRes)
+        val cfa = cfaColors(info.chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0)
         // Normalleştir + sıcak piksel temizliği (ayrı tampona; komşular okunurken üzerine yazılmasın)
-        val clean = newBuffer(qw.toLong() * qh * 16)
+        var clean = newBuffer(qw.toLong() * qh * 16)
         use("hotpix")
         bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(5, clean)
         u2i("uSize", qw, qh); u1f("uNorm", norm); u1f("uRatio", HOT_RATIO); u1f("uFloor", HOT_FLOOR)
         dispatch(qw, qh)
-        deleteBuffer(wsum)
         deleteBuffer(acc)
         glCheck("sıcak piksel")
+
+        // Uzaysal gürültü azaltma (Wiener'de piksel başına ağırlık yok: etkin kare sayısı sabit)
+        val tDn = SystemClock.elapsedRealtime()
+        val neff = if (wiener) (DN_WIENER_EFF * n).coerceAtLeast(1f) else 0f
+        val dnStrength = info.profile.denoise
+        if (dnStrength > 0f) {
+            val d = denoise(clean, wsum, qw, qh, cfa, s.toFloat(), o.toFloat(), neff, dnStrength)
+            if (d == null) { if (job.note == null) job.note = "gürültü azaltma atlandı" } else clean = d
+        }
+        deleteBuffer(wsum)
+        val tDnEnd = SystemClock.elapsedRealtime()
 
         use("prep")
         bindSampler(0, shading.first); bindSsbo(3, clean)
@@ -968,8 +993,53 @@ class HdrProcessor(private val context: Context) {
         val bmp = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
         mapBuffer(out, ow * oh * 4) { bmp.copyPixelsFromBuffer(it) }
         val tEnd = SystemClock.elapsedRealtime()
-        Log.i(TAG, "${job.label} $n kare: birleştirme ${tMerge - tUp} ms, ton eşleme ${tLtmEnd - tLtm} ms, bitirme ${tEnd - tMerge} ms")
+        Log.i(TAG, "${job.label} $n kare: birleştirme ${tMerge - tUp} ms, gürültü azaltma ${tDnEnd - tDn} ms, ton eşleme ${tLtmEnd - tLtm} ms, bitirme ${tEnd - tMerge} ms")
         return HdrOutput(bmp, dng, W, H, n)
+    }
+
+    /**
+     * Uzaysal gürültü azaltma (tek kare içinde). [clean]: normalleştirilmiş Bayer dörtlüleri.
+     * 1) dörtlüler parlaklık + renk farkına çevrilir, 2) parlaklıkta yerel benzerlik ortalaması (NLM),
+     * 3) renk farklarında geniş, kenar korumalı ortalama ve Bayer'e geri dönüş.
+     * [neff]: etkin kare sayısı (0: piksel başına [wsum]). Dönen: temizlenmiş verinin tamponu ([clean]
+     * silinmiş olur); shader yoksa ya da GPU belleği yetmezse null ([clean] değişmeden kalır).
+     */
+    private fun denoise(clean: Int, wsum: Int, qw: Int, qh: Int, cfa: IntArray, s: Float, o: Float,
+                        neff: Float, strength: Float): Int? {
+        if (DENOISE_SHADERS.any { it !in programs }) return null
+        var tmp = 0
+        var yTex = 0
+        try {
+            // Bellek önce ayrılır: yetmezse veriye dokunulmadan vazgeçilir
+            clearGlErrors()
+            tmp = newBuffer(qw.toLong() * qh * 16)
+            yTex = newTexture(qw, qh, GLES30.GL_R32F)
+        } catch (e: GpuOomException) {
+            Log.w(TAG, "Gürültü azaltma atlandı", e)
+            if (tmp != 0) deleteBuffer(tmp)
+            clearGlErrors()
+            return null
+        }
+        use("dn_prep")
+        bindSsbo(3, clean); bindSsbo(5, tmp); bindImage(0, yTex, GLES31.GL_WRITE_ONLY, GLES30.GL_R32F)
+        u2i("uSize", qw, qh); u4i("uCfa", cfa)
+        dispatch(qw, qh)
+
+        use("dn_luma")
+        bindSampler(0, yTex); bindSsbo(5, tmp); bindSsbo(4, wsum); bindSsbo(3, clean)
+        u2i("uSize", qw, qh); u2f("uNoise", s, o); u1f("uNeff", neff)
+        u1f("uH", DN_LUMA_H * strength); u1i("uRadius", DN_RADIUS); u1f("uKeep", DN_KEEP)
+        dispatch(qw, qh)
+
+        use("dn_chroma")
+        bindSsbo(3, clean); bindSsbo(4, wsum); bindSsbo(5, tmp)
+        u2i("uSize", qw, qh); u4i("uCfa", cfa); u2f("uNoise", s, o); u1f("uNeff", neff)
+        u1f("uChroma", DN_CHROMA * strength); u1i("uStep", DN_CHROMA_STEP); u1f("uGuide", DN_GUIDE)
+        dispatch(qw, qh)
+        glCheck("gürültü azaltma")
+        deleteTexture(yTex)
+        deleteBuffer(clean)
+        return tmp
     }
 
     /**

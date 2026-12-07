@@ -1,0 +1,58 @@
+// Uzaysal gürültü azaltma, 2/3: parlaklıkta yerel benzerlik ortalaması (non-local means).
+// Her dörtlü için (2R+1)x(2R+1) komşuluktaki dörtlüler, 3x3 parlaklık yamalarının benzerliğine göre
+// ağırlıklandırılır. Beklenen gürültü sensörün gürültü profilinden ve birleştirilen kare sayısından
+// hesaplanır; yamalar arasındaki fark bu gürültüyle açıklanabiliyorsa tam ağırlık, değilse (kenar,
+// doku) ağırlık hızla düşer. Aynı ağırlıklar renk farklarına da uygulanır. Parlaklık gürültüsünün
+// bir kısmı (uKeep) geri bırakılır: tamamen pürüzsüz yüzey "plastik" görünür, ince doku da korunur.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform highp sampler2D yTex;
+layout(std430, binding = 5) readonly buffer Src { vec4 src[]; };     // Y, Cr, Cb, Gd
+layout(std430, binding = 4) readonly buffer Wsum { float wsum[]; };
+layout(std430, binding = 3) writeonly buffer Dst { vec4 dst[]; };
+uniform ivec2 uSize;
+uniform vec2 uNoise;    // tek karede varyans = S*x + O (beyaz = 1)
+uniform float uNeff;    // birleştirilen etkin kare sayısı; 0 ise piksel başına wsum
+uniform float uH;       // süzme gücü (gürültü sigmasının katı)
+uniform int uRadius;    // arama yarıçapı (dörtlü)
+uniform float uKeep;    // parlaklıkta geri bırakılan pay (0: tam temizlik)
+
+float Y(ivec2 q) { return texelFetch(yTex, clamp(q, ivec2(0), uSize - 1), 0).r; }
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    int i = p.y * uSize.x + p.x;
+
+    float P[9];
+    float mean = 0.0;
+    for (int k = 0; k < 9; k++) {
+        P[k] = Y(p + ivec2(k % 3 - 1, k / 3 - 1));
+        mean += P[k];
+    }
+    mean /= 9.0;
+    float neff = uNeff > 0.0 ? uNeff : max(wsum[i], 1.0);
+    // Y = (R + 2G + B)/4 → var(Y) = (S*Y + O) / 4 (tek kare), birleştirmeyle / neff
+    float varY = max((uNoise.x * max(mean, 0.0) + uNoise.y) * 0.25 / neff, 1.0e-12);
+    float inv = 1.0 / (uH * uH * 2.0 * varY);
+
+    vec4 sum = vec4(0.0);
+    float ws = 0.0;
+    for (int dy = -uRadius; dy <= uRadius; dy++) {
+        for (int dx = -uRadius; dx <= uRadius; dx++) {
+            ivec2 q = p + ivec2(dx, dy);
+            float d = 0.0;
+            for (int k = 0; k < 9; k++) {
+                float e = P[k] - Y(q + ivec2(k % 3 - 1, k / 3 - 1));
+                d += e * e;
+            }
+            d /= 9.0;
+            float w = exp(-max(d - 2.0 * varY, 0.0) * inv);
+            ivec2 qc = clamp(q, ivec2(0), uSize - 1);
+            sum += w * src[qc.y * uSize.x + qc.x];
+            ws += w;
+        }
+    }
+    vec4 o = sum / ws;
+    o.x = mix(o.x, src[i].x, uKeep);
+    dst[i] = o;
+}

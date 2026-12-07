@@ -13,6 +13,7 @@ enum class LensKind(val label: String) { MAIN("Ana"), WIDE("Geniş"), FRONT("Ön
  * Makro (ID 3, 1,9 MP, LIMITED): sürekli RAW akışı yok. HDR+ açıkken deklanşörle art arda kısa
  *   pozlamalı RAW kareler çekilip gece hattıyla (Wiener) birleştirilir. Yakın çekimde titreme
  *   büyüdüğü için kare başına en çok 1/30 sn. Gürültü azaldığından keskinleştirme daha güçlü.
+ * Uzaysal gürültü azaltma (v0.6): geniş açıda biraz daha güçlü (küçük piksel).
  */
 data class LensProfile(
     // Bitirme
@@ -21,6 +22,8 @@ data class LensProfile(
     val saturation: Float,
     val ltmLong: Float,
     val ltmLongNight: Float,
+    /** Uzaysal gürültü azaltma gücü (1: HdrProcessor.DN_* değerleri, 0: kapalı). */
+    val denoise: Float,
     /** Lens bozulma düzeltmesi (kamera katsayı verirse). */
     val correctDistortion: Boolean,
     // Gece / art arda çekim
@@ -36,25 +39,25 @@ data class LensProfile(
     companion object {
         val MAIN = LensProfile(
             sharpen = 0.5f, contrast = 0.2f, saturation = 1.1f, ltmLong = 4f, ltmLongNight = 2f,
-            correctDistortion = true,
+            denoise = 1f, correctDistortion = true,
             nightMaxFrameNs = 125_000_000L, nightMaxFrameNoOisNs = 66_000_000L,
             nightTotalNs = 3_000_000_000L, nightMinFrames = 6, nightMaxFrames = 10,
         )
         val WIDE = LensProfile(
             sharpen = 0.4f, contrast = 0.2f, saturation = 1.1f, ltmLong = 4f, ltmLongNight = 2f,
-            correctDistortion = true,
+            denoise = 1.2f, correctDistortion = true,
             nightMaxFrameNs = 100_000_000L, nightMaxFrameNoOisNs = 66_000_000L,
             nightTotalNs = 2_000_000_000L, nightMinFrames = 6, nightMaxFrames = 12,
         )
         val FRONT = LensProfile(
             sharpen = 0.3f, contrast = 0.15f, saturation = 1.05f, ltmLong = 3f, ltmLongNight = 2f,
-            correctDistortion = true,
+            denoise = 1f, correctDistortion = true,
             nightMaxFrameNs = 66_000_000L, nightMaxFrameNoOisNs = 66_000_000L,
             nightTotalNs = 2_000_000_000L, nightMinFrames = 6, nightMaxFrames = 10,
         )
         val MACRO = LensProfile(
             sharpen = 0.7f, contrast = 0.2f, saturation = 1.1f, ltmLong = 3f, ltmLongNight = 2f,
-            correctDistortion = true,
+            denoise = 1f, correctDistortion = true,
             nightMaxFrameNs = 33_000_000L, nightMaxFrameNoOisNs = 33_000_000L,
             nightTotalNs = 400_000_000L, nightMinFrames = 6, nightMaxFrames = 8,
         )

@@ -1,0 +1,22 @@
+// Uzaysal gürültü azaltma, 1/3: Bayer dörtlülerini parlaklık + renk farkına çevirir.
+// Y = (R + 2G + B) / 4, Cr = R - G, Cb = B - G, Gd = (G1 - G2) / 2 (G = (G1 + G2) / 2).
+// Y ayrıca bir dokuya yazılır: benzerlik araması (dn_luma) onu çok kez okur.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) readonly buffer Src { vec4 src[]; };
+layout(std430, binding = 5) writeonly buffer Dst { vec4 dst[]; };
+layout(r32f, binding = 0) writeonly uniform highp image2D yImg;
+uniform ivec2 uSize;    // gri (dörtlü) boyut
+uniform ivec4 uCfa;     // 2x2 konumdaki rengin sırası (0 R, 1 G_çift, 2 G_tek, 3 B)
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    int i = p.y * uSize.x + p.x;
+    vec4 v = src[i];
+    vec4 c; // renk sırasıyla: R, G1, G2, B
+    for (int k = 0; k < 4; k++) c[uCfa[k]] = v[k];
+    float g = 0.5 * (c.y + c.z);
+    float y = 0.25 * (c.x + 2.0 * g + c.w);
+    dst[i] = vec4(y, c.x - g, c.w - g, 0.5 * (c.y - c.z));
+    imageStore(yImg, p, vec4(y, 0.0, 0.0, 0.0));
+}
