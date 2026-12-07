@@ -52,6 +52,8 @@ abstract class Shot(
     @Volatile var fringeFixed = 0
     /** 2x çekim süper çözünürlükle birleştirildi (değilse kırpılıp büyütüldü). */
     @Volatile var superRes = false
+    /** Deneme menüsündeki adım seçimi (v0.12), çekim anındaki hâli. */
+    val steps: Steps = Steps.snapshot()
     abstract val label: String
     /** Görüntüleri bırakır (kamera kapanırken). */
     abstract fun releaseImages()
@@ -861,7 +863,7 @@ class HdrProcessor(private val context: Context) {
             Log.i(TAG, "${job.label}: ${cand.size} aday, referans $refIdx, netlik ölçümü ${SystemClock.elapsedRealtime() - t0} ms")
 
             // Astro: adaylardan sıcak piksel haritası (her kare birleştirilmeden önce düzeltilir)
-            val hot = if (job.astro) astroMask(cand) else 0
+            val hot = if (job.astro && job.steps.astroMask) astroMask(cand) else 0
 
             // 3) Kalan adaylar ve gelen kareler sırayla birleştirilir
             val out = process(job, ref, emptyList(), next = { next() }, onStreamEnd = { endStream() },
@@ -1070,8 +1072,9 @@ class HdrProcessor(private val context: Context) {
         job.refResult = refRes
         val zoomed = job.zoom == 2 && (refUp.w < refUp.fullW || refUp.h < refUp.fullH)
         val astro = (job as? NightJob)?.astro == true
+        val st = job.steps
         // Süper çözünürlük: 2x HDR+ (gece/makro Wiener yolu kırpılıp büyütülür)
-        val sr = zoomed && !wiener && SR_SHADERS.all { it in programs }
+        val sr = zoomed && !wiener && st.superRes && SR_SHADERS.all { it in programs }
         job.superRes = sr
         // Orta bölge (tam RAW) ve yüklenen dikdörtgendeki yeri
         val zr = zoomRegion(refUp.fullW, refUp.fullH)
@@ -1108,7 +1111,7 @@ class HdrProcessor(private val context: Context) {
         val wch = if (sr) newBuffer(aqw.toLong() * aqh * 16) else 0
         val flowBuf = if (sr) newBuffer(nt.toLong() * 16) else 0
         val flowTex = if (sr) newTexture(tiles[0][0], tiles[0][1], GLES30.GL_RGBA32F) else 0
-        val hotMask = if (sr) newTexture(W, H, GLES30.GL_R32F) else 0
+        val srHot = if (sr) newTexture(W, H, GLES30.GL_R32F) else 0
         val flowHost = if (sr) ByteBuffer.allocateDirect(nt * 16).order(ByteOrder.nativeOrder()) else null
         var fitOk = 0
 
@@ -1169,7 +1172,7 @@ class HdrProcessor(private val context: Context) {
         fun srPass(u: Up, isRef: Boolean) {
             val m = u.meta
             use("sr_merge")
-            bindSampler(0, gRef[0]); bindSampler(1, gAlt[0]); bindSampler(2, hotMask); bindSampler(3, flowTex)
+            bindSampler(0, gRef[0]); bindSampler(1, gAlt[0]); bindSampler(2, srHot); bindSampler(3, flowTex)
             bindSsbo(0, u.buf); bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(6, wch)
             u2i("uOutSize", aqw, aqh); u2i("uSize", qw, qh); u2i("uRawSize", u.w, u.h)
             u1i("uStride", u.stride); u4f("uBlack", m.black); u1f("uInvRange", 1f / m.range)
@@ -1231,7 +1234,7 @@ class HdrProcessor(private val context: Context) {
                 GLES20.glBufferSubData(GLES31.GL_SHADER_STORAGE_BUFFER, 0, nt * 8, alBytes)
             }
             // v0.11: yer karosu varsa sınır karolarında piksel başına gök/yer kaydırması
-            if (fit.ok && fit.ground > 0 && "astro_seg" in programs && !segFailed) {
+            if (fit.ok && fit.ground > 0 && st.astroSeg && "astro_seg" in programs && !segFailed) {
                 try {
                     if (shiftMap == 0) {
                         shiftMap = newBuffer(qw.toLong() * qh * 8)
@@ -1268,7 +1271,7 @@ class HdrProcessor(private val context: Context) {
         if (sr) {
             // Sıcak/ölü piksel haritası (sensörde sabit: bütün karelerde aynı harita)
             use("sr_hot")
-            bindSsbo(0, refUp.buf); bindImage(0, hotMask, GLES31.GL_WRITE_ONLY, GLES30.GL_R32F)
+            bindSsbo(0, refUp.buf); bindImage(0, srHot, GLES31.GL_WRITE_ONLY, GLES30.GL_R32F)
             u2i("uRawSize", W, H); u1i("uStride", refUp.stride); u4f("uBlack", refMeta.black)
             u1f("uInvRange", 1f / refMeta.range); u1f("uRatio", HOT_RATIO); u1f("uFloor", HOT_FLOOR)
             dispatch(W, H)
@@ -1294,11 +1297,13 @@ class HdrProcessor(private val context: Context) {
         fun mergeOne(u: Up) {
             try {
                 if (stop) return
+                // Deneme: birleştirme kapalı, yalnız referans kare (diğerleri silinir)
+                if (!st.merge) return
                 if (hotMask != 0) astroFix(u, hotMask)
                 pyramid(u, gAlt)
                 align()
                 if (sr) alignSub()
-                if (astro) skyModel()
+                if (astro && st.astroSky) skyModel()
                 GLES20.glFinish()
                 if (oomPending("hizalama, kare ${merged + 1}")) { stop = true; return }
                 if (sr) {
@@ -1342,7 +1347,7 @@ class HdrProcessor(private val context: Context) {
             u2i("uSize", aqw, aqh); u1f("uEff", SR_EFF)
             dispatch(aqw, aqh)
             glCheck("süper çözünürlük")
-            deleteBuffer(wch); deleteBuffer(flowBuf); deleteTexture(flowTex); deleteTexture(hotMask)
+            deleteBuffer(wch); deleteBuffer(flowBuf); deleteTexture(flowTex); deleteTexture(srHot)
             Log.i(TAG, "Süper çözünürlük: $n kare, el titremesi modeli ${fitOk}/${n - 1} karede oturdu")
         }
         // Piramit artık gerekmez (bitirmede bellek açılsın)
@@ -1352,7 +1357,7 @@ class HdrProcessor(private val context: Context) {
 
         // Parlak bölge kurtarma: koyu kareyi referansa hizala, kırpılmış kanalları ondan tamamla
         var clipLevel = 1f
-        if (dark != null && sr) {
+        if (dark != null && (sr || !st.dark)) {
             deleteBuffer(dark.buf)   // süper çözünürlükte koyu kare kullanılmaz (istenmez de)
         } else if (dark != null) {
             try {
@@ -1411,8 +1416,12 @@ class HdrProcessor(private val context: Context) {
         var clean = newBuffer(fqw.toLong() * fqh * 16)
         use("hotpix")
         bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(5, clean)
-        // Astro: kusurlu pikseller karelerde düzeltildi; burada tek noktalık temizlik yıldızları silerdi
-        u2i("uSize", fqw, fqh); u1f("uNorm", norm); u1f("uRatio", if (hotMask != 0) 1.0e9f else HOT_RATIO); u1f("uFloor", HOT_FLOOR)
+        // Astro: kusurlu pikseller karelerde düzeltildi; burada tek noktalık temizlik yıldızları silerdi.
+        // Kapalıyken eşik 1e9 mutlak tabana çekilir (v0.12; önceki 1e9 oranı siyah altı negatif pikselleri
+        // "ölü" sayıp komşu ortalamasıyla değiştiriyor, karanlık gökü hafifçe aydınlatıyordu)
+        val hotOn = !astro && st.hotpix
+        u2i("uSize", fqw, fqh); u1f("uNorm", norm)
+        u1f("uRatio", if (hotOn) HOT_RATIO else 1f); u1f("uFloor", if (hotOn) HOT_FLOOR else 1.0e9f)
         dispatch(fqw, fqh)
         deleteBuffer(acc)
         glCheck("sıcak piksel")
@@ -1420,7 +1429,7 @@ class HdrProcessor(private val context: Context) {
         // Uzaysal gürültü azaltma (Wiener'de piksel başına ağırlık yok: etkin kare sayısı sabit)
         val tDn = SystemClock.elapsedRealtime()
         val neff = if (wiener) (DN_WIENER_EFF * n).coerceAtLeast(1f) else 0f
-        val dnStrength = info.profile.denoise
+        val dnStrength = if (st.denoise) info.profile.denoise else 0f
         if (dnStrength > 0f) {
             val d = denoise(clean, wsum, fqw, fqh, cfa, s.toFloat(), o.toFloat(), neff, dnStrength)
             if (d == null) { if (job.note == null) job.note = "gürültü azaltma atlandı" } else clean = d
@@ -1431,7 +1440,7 @@ class HdrProcessor(private val context: Context) {
         // Yanal renk sapması (v0.9): ölçüm gölgeleme ve beyaz dengeden önce (kanal kazancını model yutar;
         // kırpılmış pikseller ham değerden ayıklanır), düzeltme sonra (gri kenarda renk farkı sıfır olsun)
         val srcMap = floatArrayOf(srcOx.toFloat(), srcOy.toFloat(), srcZ.toFloat())
-        val caModel = if (info.profile.correctCa) {
+        val caModel = if (info.profile.correctCa && st.ca) {
             chromaModel(info, refRes, clean, fqw, fqh, cfa, srcMap, refUp.fullW, refUp.fullH, 0.95f * clipLevel, zoomed)
         } else null
         val tCaEnd = SystemClock.elapsedRealtime()
@@ -1453,7 +1462,7 @@ class HdrProcessor(private val context: Context) {
         val tCaFix = SystemClock.elapsedRealtime()
 
         // Mor saçak bastırma (v0.10): gölgeleme, beyaz denge ve yanal renk sapması düzeltmesinden sonra
-        if (!astro && info.profile.purpleFringe > 0f) {
+        if (!astro && st.fringe && info.profile.purpleFringe > 0f) {
             val neffPf = (if (wiener) DN_WIENER_EFF * n else 0.7f * n).coerceAtLeast(1f) *
                 (if (dnStrength > 0f) 9f else 1f)   // gürültü azaltma renk gürültüsünü ~3 kat (std) azaltır
             val cnt = purpleFringe(clean, fqw, fqh, cfa, wb, s.toFloat(), o.toFloat(), neffPf,
@@ -1475,8 +1484,9 @@ class HdrProcessor(private val context: Context) {
         val prof = info.profile
         val isNight = (job as? NightJob)?.night == true
         val exps = floatArrayOf(LTM_SHORT, 1f, if (isNight) prof.ltmLongNight else prof.ltmLong)
-        val gainMap = localToneMap(clean, fqw, fqh, cfa, ccm, gain, exps)
+        val gainMap = (if (st.ltm) localToneMap(clean, fqw, fqh, cfa, ccm, gain, exps)
             ?: Triple(constTexture(1f), 1, 1).also { if (job.note == null) job.note = "yerel ton eşleme atlandı" }
+            else Triple(constTexture(1f), 1, 1))
         val tLtmEnd = SystemClock.elapsedRealtime()
 
         val rgb = newTexture(FW, FH, GLES30.GL_RGBA8)
@@ -1498,7 +1508,7 @@ class HdrProcessor(private val context: Context) {
         val rot = job.rotation
         val ow = if (rot == 90 || rot == 270) VH else VW
         val oh = if (rot == 90 || rot == 270) VW else VH
-        val dist = if (prof.correctDistortion) Distortion.forFrame(info, refRes, refUp.fullW, refUp.fullH, DISTORT_MIN_SCALE) else null
+        val dist = if (prof.correctDistortion && st.distort) Distortion.forFrame(info, refRes, refUp.fullW, refUp.fullH, DISTORT_MIN_SCALE) else null
         if (dist != null) job.distortionFixed = true
         val viewOx = if (zoomed) zr[0] else 0
         val viewOy = if (zoomed) zr[1] else 0
@@ -1508,7 +1518,7 @@ class HdrProcessor(private val context: Context) {
         use("output")
         bindImage(0, rgb, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8); bindSsbo(5, out)
         u2i("uSrcSize", FW, FH); u2i("uOutSize", ow, oh); u2i("uVirtSize", VW, VH)
-        u1i("uRot", rot); u1f("uSharp", prof.sharpen * if (zoomed) ZOOM_SHARPEN else 1f)
+        u1i("uRot", rot); u1f("uSharp", if (!st.sharpen) 0f else prof.sharpen * if (zoomed) ZOOM_SHARPEN else 1f)
         u1i("uExact", if (exact) 1 else 0)
         GLES20.glUniform3f(loc("uView"), viewOx.toFloat(), viewOy.toFloat(), viewZ.toFloat())
         GLES20.glUniform3f(loc("uSrcMap"), srcOx.toFloat(), srcOy.toFloat(), srcZ.toFloat())

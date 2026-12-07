@@ -2,6 +2,7 @@ package com.bee.ibnulheysem
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.ColorMatrix
@@ -161,6 +162,7 @@ class MainActivity : Activity(), CameraListener {
         val width = resources.displayMetrics.widthPixels
         findViewById<FrameLayout>(R.id.previewBox).layoutParams.height = width * 4 / 3
 
+        Steps.load(prefs)
         controller = CameraController(this, this)
         controller.rawEnabled = prefs.getBoolean("raw", false)
         controller.hdrEnabled = prefs.getBoolean("hdr", true)
@@ -234,6 +236,10 @@ class MainActivity : Activity(), CameraListener {
             proPanel.visibility = if (show) View.VISIBLE else View.GONE
             btnPro.isSelected = show
         }
+        // Deneme menüsü: PRO'ya uzun basınca da açılır
+        btnPro.setOnLongClickListener { showSteps(); true }
+        updateStepsUi()
+        if (Steps.offCount > 0) toastLong("Deneme: ${Steps.offCount} işleme adımı kapalı (PRO → Adımlar)")
 
         proSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
@@ -630,17 +636,54 @@ class MainActivity : Activity(), CameraListener {
         proItems = items
         proChips.removeAllViews()
         val density = resources.displayMetrics.density
-        for (item in items) {
-            val chip = TextView(this, null, 0, R.style.Pill)
-            chip.layoutParams = LinearLayout.LayoutParams(
+        fun newChip() = TextView(this, null, 0, R.style.Pill).apply {
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, (34 * density).roundToInt()
             ).apply { marginStart = (3 * density).roundToInt(); marginEnd = (3 * density).roundToInt() }
-            chip.textSize = 13f
+            textSize = 13f
+        }
+        for (item in items) {
+            val chip = newChip()
             chip.setOnClickListener { selectPro(item) }
             item.chip = chip
             proChips.addView(chip)
         }
+        stepsChip = newChip().apply { setOnClickListener { showSteps() } }
+        proChips.addView(stepsChip)
+        updateStepsUi()
         selectPro(items.firstOrNull())
+    }
+
+    // ------------------------------------------------------------------ Deneme menüsü (v0.12)
+
+    private var stepsChip: TextView? = null
+
+    /** İşleme adımlarını tek tek açıp kapatma. Seçim hatırlanır; çekim anındaki hâli kullanılır. */
+    private fun showSteps() {
+        val all = Step.values()
+        val labels = all.map { if (it.hint.isEmpty()) it.title else "${it.title}  (${it.hint})" }.toTypedArray()
+        val checked = BooleanArray(all.size) { Steps.isOn(all[it]) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Deneme: işleme adımları")
+            .setMultiChoiceItems(labels, checked) { _, i, on ->
+                Steps.set(prefs, all[i], on)
+                updateStepsUi()
+            }
+            .setPositiveButton("Tamam", null)
+            .setNeutralButton("Hepsini aç") { _, _ ->
+                Steps.resetAll(prefs)
+                updateStepsUi()
+                toast("Bütün adımlar açık")
+            }
+            .show()
+    }
+
+    /** Kapalı adım varsa PRO düğmesinde ve Adımlar çipinde görünsün (unutulmasın). */
+    private fun updateStepsUi() {
+        val n = Steps.offCount
+        btnPro.text = if (n > 0) "PRO·$n" else "PRO"
+        stepsChip?.text = if (n > 0) "Adımlar · $n kapalı" else "Adımlar"
+        stepsChip?.isSelected = n > 0
     }
 
     private fun selectPro(item: ProItem?) {

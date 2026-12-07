@@ -704,7 +704,7 @@ class CameraController(private val context: Context, private val listener: Camer
         if (z == 1) {
             val clip = try { clippedFraction(ci, ref) } catch (e: Exception) { Log.w(TAG, "kırpılma ölçülemedi", e); 0f }
             Log.i(TAG, "HDR+: kırpılan piksel oranı ${"%.4f".format(Locale.US, clip)}")
-            if (clip >= HDR_CLIP_FRACTION) requestDark(ci, job, ref.result)
+            if (clip >= HDR_CLIP_FRACTION && job.steps.dark) requestDark(ci, job, ref.result)
         }
         main.post {
             listener.onCaptureStarted(0L)
@@ -872,7 +872,7 @@ class CameraController(private val context: Context, private val listener: Camer
         val job = NightJob(ci, jpegOrientation(ci), base, rawEnabled && z == 1, n, extraGain.toFloat(),
             timeoutMs = n * (frameMs + if (astro) 500L else 0L) + 6000L, startMs = SystemClock.elapsedRealtime(),
             night = night, zoom = z, astro = astro)
-        if (astro && ci.realtimeTimestamps && steady.available) {
+        if (astro && job.steps.astroShake && ci.realtimeTimestamps && steady.available) {
             val a = ci.activeArray
             val corner = (kotlin.math.hypot(a.width().toDouble(), a.height().toDouble()) / 2).toFloat()
             job.shake = { r ->
@@ -1017,7 +1017,8 @@ class CameraController(private val context: Context, private val listener: Camer
                     (if (job.distortionFixed && job.info.kind != LensKind.MAIN) " · bozulma düzeltildi" else "") +
                     (job.caFixed?.let { " · renk sapması düzeltildi" + if (it != "ölçüldü") " ($it)" else "" } ?: "") +
                     (if (job.fringeFixed >= HdrProcessor.PF_REPORT_MIN) " · mor saçak bastırıldı" else "") +
-                    (job.note?.let { " · $it" } ?: "")
+                    (job.note?.let { " · $it" } ?: "") +
+                    (if (!job.steps.allOn) " · deneme, kapalı: ${job.steps.offText}" else "")
                 main.post {
                     listener.onPhotoSaved(uri, err)
                     if (uri != null) listener.onHdrDone(summary)
@@ -1050,7 +1051,8 @@ class CameraController(private val context: Context, private val listener: Camer
             ex.setAttribute(ExifInterface.TAG_MODEL, android.os.Build.MODEL)
             val extra = if ((job as? HdrJob)?.darkUsed == true) " +dark" else ""
             val sr = if (job.superRes) " superres" else ""
-            ex.setAttribute(ExifInterface.TAG_SOFTWARE, "IbnulHeysem ${job.label} ${job.mergedCount} frames$extra$sr")
+            val off = job.steps.offExif.let { if (it.isEmpty()) "" else " $it" }
+            ex.setAttribute(ExifInterface.TAG_SOFTWARE, "IbnulHeysem ${job.label} ${job.mergedCount} frames$extra$sr$off")
             if (job.zoom == 2) ex.setAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO, "2/1")
             ex.setAttribute(ExifInterface.TAG_DATETIME, now)
             ex.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
@@ -1078,6 +1080,7 @@ class CameraController(private val context: Context, private val listener: Camer
                 if (job.zoom == 2) (if (job.superRes) " (süper çözünürlük)" else " (kırpma)") else "")
             if (r != null) appendLine("ISO ${r.get(CaptureResult.SENSOR_SENSITIVITY)}, pozlama ${r.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns")
             appendLine("Birleştirilen kare: ${job.mergedCount}" + (job.note?.let { " ($it)" } ?: ""))
+            if (!job.steps.allOn) appendLine("Deneme menüsünde kapalı adımlar: ${job.steps.offText}")
             appendLine("GPU: ${processor.gpuInfo}" + (processor.initError?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""))
             try {
                 val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
