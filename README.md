@@ -76,6 +76,28 @@ renk gürültüsü 11 kat az; ortalama parlaklık değişmiyor (%0,4'ten az); %1
 8 karede tam, gecede %92, tek karede %80–86 korunuyor; ince kırmızı çizgilerin rengi tam korunuyor.
 Karanlıkta parlaklığı aynı, yalnız rengi değişen ince desen (%50 civarı) zayıflıyor.
 
+## Astro (v0.8)
+
+**GECE** düğmesine ikinci kez dokununca **ASTRO** olur (üçüncüde kapanır). Telefon sehpada olmalı.
+Deklanşörden sonra 3 sn geri sayım (dokunmanın sarsıntısı geçsin; yeniden basmak iptal eder).
+
+1. Kare başına uzun pozlama, ISO ≤800: ana kamerada 16 sn, geniş açıda 20 sn, önde 8 sn; toplam ~2 dk
+   (önde 1 dk), 4–15 kare. Gökyüzü önizlemede çok karanlıksa hedef ISO 800 × 16 sn; daha aydınlıksa
+   önizleme pozlamasının 4 katı. Pro modda ISO/enstantane elle verilebilir. Odak sonsuz (Pro'da elle
+   odak verilmişse o), OIS kapalı. Makroda astro yok.
+2. İlk 4 kareden sıcak/ölü piksel haritası (`astro_mask.comp`): bir piksel ancak karelerin çoğunda aynı
+   yerde aykırıysa ve ışığı bitişik piksellere yayılmamışsa kusurludur (yıldızlar kareden kareye kayar
+   ve yana yayılır). Her kare birleştirilmeden önce düzeltilir (`astro_fix.comp`). Gece yolundaki son
+   tek nokta temizliği astroda kapalı (yıldızları da siliyordu).
+3. Gökyüzü hareket modeli (`HdrProcessor.fitSky`): kaydırma çizelgesindeki sıfırdan uzak tepe
+   gökyüzünün kaymasıdır; karolara afin model oturtulur. Gürültüden başka bir şey içermeyen gök karoları
+   modelin kaydırmasını alır, sıfırda kalan yer karoları yerinde kalır.
+4. Wiener birleştirme ve bitirme gece modundaki gibi.
+
+Sentetik sınama (6 kare, 900 yıldız, 300 sıcak piksel, kare başına 0,4–7,4 px gökyüzü kayması):
+gece yolunda yıldızların %23–43'ü siliniyordu, astroda %0; yıldız akısı 0,59 → 0,94–0,99; güçlü
+sıcak piksellerin %98'i yakalanıyor, 8σ aykırı nokta 24 → 7; gürültü 2,25 kat az (üst sınır 2,45).
+
 ## Derleme
 
 `main` dalına her gönderimde GitHub Actions APK'yı derler ve **Releases** sayfasına koyar.
@@ -90,3 +112,5 @@ Sürüm numarası `gradle.properties` içindeki `appVersionPrefix` + derleme num
 - **v0.4** HDR ve ton ayarı
 - **v0.5** Ayar turları
 - **v0.6** Uzaysal gürültü azaltma
+- **v0.7** 2x süper çözünürlük zoom
+- **v0.8** Astro (sehpa, uzun pozlama)

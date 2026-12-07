@@ -34,6 +34,7 @@ class MainActivity : Activity(), CameraListener {
         private const val ID_FRONT = "1"
         private const val ID_WIDE = "2"
         private const val ID_MACRO = "3"
+        private const val ASTRO_DELAY_S = 3
 
         private val ISO_STEPS = intArrayOf(
             50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800,
@@ -151,6 +152,7 @@ class MainActivity : Activity(), CameraListener {
         controller.rawEnabled = prefs.getBoolean("raw", false)
         controller.hdrEnabled = prefs.getBoolean("hdr", true)
         controller.nightEnabled = prefs.getBoolean("night", false)
+        controller.astroEnabled = prefs.getBoolean("astro", false)
         backId = prefs.getString("lens", ID_MAIN) ?: ID_MAIN
         controller.zoom = if (backId == ID_MAIN && prefs.getInt("zoom", 1) == 2) 2 else 1
 
@@ -191,16 +193,27 @@ class MainActivity : Activity(), CameraListener {
         }
         btnHdr.isSelected = controller.hdrEnabled
 
+        // Kapalı → GECE → ASTRO → kapalı (astro kullanılamıyorsa GECE'den kapalıya)
         btnNight.setOnClickListener {
             if (busy) return@setOnClickListener
             controller.nightBlockReason()?.let { toastLong("Gece modu kullanılamıyor: $it"); return@setOnClickListener }
-            controller.nightEnabled = !controller.nightEnabled
-            btnNight.isSelected = controller.nightEnabled
-            prefs.edit().putBoolean("night", controller.nightEnabled).apply()
+            val astroWhy = controller.astroBlockReason()
+            when {
+                !controller.nightEnabled -> { controller.nightEnabled = true; controller.astroEnabled = false }
+                !controller.astroEnabled && astroWhy == null -> controller.astroEnabled = true
+                else -> { controller.nightEnabled = false; controller.astroEnabled = false }
+            }
+            prefs.edit().putBoolean("night", controller.nightEnabled).putBoolean("astro", controller.astroEnabled).apply()
+            updateNightUi(true)
             controller.updatePreview()
-            toast(if (controller.nightEnabled) "Gece modu: çok kareli uzun çekim, telefonu sabit tutun" else "Gece modu kapalı")
+            toast(when {
+                controller.astroEnabled -> "Astro: telefonu sehpaya koyun · ${ASTRO_DELAY_S} sn geri sayımla 1–2 dk çekim"
+                controller.nightEnabled -> "Gece modu: çok kareli uzun çekim, telefonu sabit tutun" +
+                    (astroWhy?.let { " (astro yok: $it)" } ?: "")
+                else -> "Gece modu kapalı"
+            })
         }
-        btnNight.isSelected = controller.nightEnabled
+        updateNightUi(true)
 
         btnPro.setOnClickListener {
             val show = proPanel.visibility != View.VISIBLE
@@ -270,6 +283,8 @@ class MainActivity : Activity(), CameraListener {
 
     override fun onPause() {
         orientationListener.disable()
+        countdown = 0
+        txtStatus.removeCallbacks(tick)
         started = false
         controller.stop()
         busy = false
@@ -353,9 +368,45 @@ class MainActivity : Activity(), CameraListener {
         lensMacro.isSelected = backId == ID_MACRO
     }
 
+    private fun updateNightUi(capable: Boolean) {
+        val astro = controller.nightEnabled && controller.astroEnabled
+        btnNight.text = if (astro) "ASTRO" else "GECE"
+        btnNight.isSelected = controller.nightEnabled && capable
+    }
+
+    // Astro geri sayımı: deklanşöre dokunmak sehpadaki telefonu sallar
+    private var countdown = 0
+    private val tick = object : Runnable {
+        override fun run() {
+            if (countdown <= 0) return
+            countdown--
+            if (countdown == 0) {
+                controller.takePicture()
+            } else {
+                showStatus("Astro · $countdown · dokunmayın")
+                txtStatus.postDelayed(this, 1000)
+            }
+        }
+    }
+
     private fun shoot() {
+        if (countdown > 0) {
+            // Geri sayım sırasında yeniden basmak iptal eder
+            countdown = 0
+            txtStatus.removeCallbacks(tick)
+            busy = false
+            shutter.isEnabled = true
+            hideStatus()
+            toast("Astro iptal edildi")
+            return
+        }
         if (busy || !started) return
         busy = true
+        if (controller.nightEnabled && controller.astroEnabled && controller.astroBlockReason() == null) {
+            countdown = ASTRO_DELAY_S + 1
+            tick.run()
+            return
+        }
         shutter.isEnabled = false
         controller.takePicture()
     }
@@ -366,7 +417,7 @@ class MainActivity : Activity(), CameraListener {
         // Kullanılamayan düğme soluk görünür ama dokunulabilir: dokununca nedeni söyler
         btnNight.isEnabled = true
         btnNight.alpha = if (nightCapable) 1f else 0.4f
-        btnNight.isSelected = controller.nightEnabled && nightCapable
+        updateNightUi(nightCapable)
         btnRaw.isEnabled = rawActive
         btnRaw.isSelected = controller.rawEnabled && rawActive
         btnHdr.isEnabled = true
@@ -434,14 +485,27 @@ class MainActivity : Activity(), CameraListener {
     }
 
     private var burstLabel = "Gece"
+    private var burstFrameMs = 0L
 
     override fun onNightStarted(label: String, frames: Int, exposureNs: Long, iso: Int, totalMs: Long) {
         burstLabel = label
-        showStatus("$label · $frames × ${formatShutter(exposureNs / 1e9)} · ISO $iso · telefonu sabit tutun")
+        burstFrameMs = exposureNs / 1_000_000L
+        shutter.isEnabled = false
+        showStatus("$label · $frames × ${formatShutter(exposureNs / 1e9)} · ISO $iso · ${holdHint()}" +
+            if (totalMs >= 10_000L) " · ~${formatDuration(totalMs)}" else "")
     }
 
     override fun onNightProgress(received: Int, expected: Int) {
-        showStatus("$burstLabel · $received/$expected kare · telefonu sabit tutun")
+        val left = (expected - received) * burstFrameMs
+        showStatus("$burstLabel · $received/$expected kare · ${holdHint()}" +
+            if (left >= 10_000L) " · kalan ~${formatDuration(left)}" else "")
+    }
+
+    private fun holdHint() = if (burstLabel.startsWith("Astro")) "dokunmayın" else "telefonu sabit tutun"
+
+    private fun formatDuration(ms: Long): String {
+        val sec = (ms + 500) / 1000
+        return if (sec >= 60) String.format(Locale("tr"), "%d:%02d", sec / 60, sec % 60) else "$sec sn"
     }
 
     private val hideSummary = Runnable { hideStatus() }

@@ -89,6 +89,15 @@ class CameraController(private val context: Context, private val listener: Camer
         // 1/8 sn (1/5 sn bulanık çıktı), toplam 3 sn, 6–10 kare (15 karede GPU belleği yetmedi)).
         private const val NIGHT_ISO_MAX = 800                 // gerçek (analog) ISO sınırı; üstü dijital
         private const val NIGHT_BRIGHTEN = 1.0                // önizleme otomatik pozlamasına göre çarpan (v0.5'te ayarlanacak)
+
+        // Astro (v0.8, sehpa). Kare süresi ve toplam süre lense göre LensProfile.kt'de (ana: 16 sn, toplam 2 dk).
+        // Önizlemenin otomatik pozlaması karanlık gökte kendi sınırına (ISO 6400 civarı, ~1/10 sn) takılır;
+        // önizleme ISO'su ASTRO_DARK_ISO ve üstündeyse ışık hedefi en az ASTRO_DARK_TARGET (ISO 800 × 16 sn).
+        private const val ASTRO_BRIGHTEN = 4.0
+        private const val ASTRO_DARK_ISO = 3200
+        private const val ASTRO_DARK_TARGET = 800.0 * 16e9
+        private const val ASTRO_MIN_FRAME_NS = 1_000_000_000L
+        private const val ASTRO_MAX_GAIN = 4.0
     }
 
     private val manager = context.getSystemService(CameraManager::class.java)
@@ -134,6 +143,8 @@ class CameraController(private val context: Context, private val listener: Camer
     val processor = HdrProcessor(context)
     @Volatile var hdrEnabled = true
     @Volatile var nightEnabled = false
+    /** Gece modunun astro (sehpa) biçimi: nightEnabled ile birlikte. */
+    @Volatile var astroEnabled = false
     /** Kullanıcının seçtiği yakınlaştırma (1 ya da 2). Yalnız ana kamerada uygulanır ([zoomFor]). */
     @Volatile var zoom = 1
     private var ringMode = false
@@ -301,6 +312,17 @@ class CameraController(private val context: Context, private val listener: Camer
     private fun nightCapable(ci: CameraInfo) =
         rawInSession && ci.fullOrBetter && ci.manualSensor && processor.initError.let { it == null || it == "" } &&
             processor.nightError == null
+
+    /** Astro: gece modu + astro shader'ları; makroda yok. */
+    private fun astroCapable(ci: CameraInfo) =
+        nightCapable(ci) && processor.astroError == null && ci.profile.astroMaxFrameNs > 0
+
+    /** Astro şu an kullanılamıyorsa nedeni. */
+    fun astroBlockReason(): String? {
+        val ci = info ?: return "Kamera henüz açılmadı"
+        return nightBlockReason() ?: processor.astroError
+            ?: (if (ci.profile.astroMaxFrameNs <= 0) "Bu lenste astro yok" else null)
+    }
 
     /** HDR+ şu an kullanılamıyorsa nedeni (düğmeye dokununca gösterilir). */
     fun hdrBlockReason(): String? {
@@ -578,7 +600,8 @@ class CameraController(private val context: Context, private val listener: Camer
         h.post {
             val ci = info ?: return@post
             if (nightEnabled && nightCapable(ci)) {
-                if (takeNight(ci)) return@post
+                val astro = astroEnabled && astroCapable(ci)
+                if (takeNight(ci, astro = astro)) return@post
                 main.post { listener.onHdrUnavailable("Gece çekimi başlatılamadı, tek kare çekiliyor") }
             }
             if (hdrEnabled && burstHdr(ci) && hdrCapable(ci) && !(settings.manualExposure &&
@@ -772,7 +795,7 @@ class CameraController(private val context: Context, private val listener: Camer
      * Eksik kalan parlaklık birleştirmeden sonra (gürültüsü azalmış görüntüde) dijital kazançla tamamlanır.
      * [night] = false: makroda HDR+ (aynı yol, önizleme parlaklığında, kısa kareler, gece aydınlatması yok).
      */
-    private fun takeNight(ci: CameraInfo, night: Boolean = true): Boolean {
+    private fun takeNight(ci: CameraInfo, night: Boolean = true, astro: Boolean = false): Boolean {
         if (!processor.ready || processor.busy || activeJob != null) return false
         val dev = device ?: return false
         val s = session ?: return false
@@ -791,7 +814,23 @@ class CameraController(private val context: Context, private val listener: Camer
         val exp: Long
         val n: Int
         var extraGain = 1.0
-        if (settings.manualExposure && ci.manualSensor) {
+        if (astro && settings.manualExposure && ci.manualSensor) {
+            // Astro, Pro değerleriyle: verilmeyen değer lensin astro varsayılanından
+            exp = (settings.exposureNs ?: prof.astroMaxFrameNs).coerceIn(expMin, expMaxDev)
+            iso = (settings.iso ?: isoMax).coerceIn(isoMin, isoR?.upper ?: 6400)
+            n = (prof.astroTotalNs / exp).toInt().coerceIn(prof.astroMinFrames, prof.astroMaxFrames)
+        } else if (astro) {
+            // Önce ISO 800'de uzun süre; sahne parlaksa önce ISO, sonra süre düşer
+            var target = (lastIso ?: 6400).toDouble() * (lastExposure ?: 100_000_000L).toDouble() * ASTRO_BRIGHTEN
+            if ((lastIso ?: 6400) >= ASTRO_DARK_ISO) target = maxOf(target, ASTRO_DARK_TARGET)
+            val expMax = minOf(prof.astroMaxFrameNs, expMaxDev)
+            var e = (target / isoMax).toLong().coerceIn(minOf(ASTRO_MIN_FRAME_NS, expMax), expMax)
+            var i = Math.round(target / e).toInt().coerceIn(isoMin, isoMax)
+            if (i.toDouble() * e > target * 1.2) e = (target / i).toLong().coerceIn(expMin, expMax)
+            exp = e; iso = i
+            extraGain = (target / (iso.toDouble() * exp)).coerceIn(1.0, ASTRO_MAX_GAIN)
+            n = (prof.astroTotalNs / exp).toInt().coerceIn(prof.astroMinFrames, prof.astroMaxFrames)
+        } else if (settings.manualExposure && ci.manualSensor) {
             // Pro modda kullanıcının değerleri (sehpada uzun pozlama için)
             iso = (settings.iso ?: lastIso ?: 800).coerceIn(isoMin, isoR?.upper ?: 6400)
             exp = (settings.exposureNs ?: lastExposure ?: 100_000_000L).coerceIn(expMin, expMaxDev)
@@ -810,7 +849,8 @@ class CameraController(private val context: Context, private val listener: Camer
         val frameMs = maxOf(exp / 1_000_000L, 33L)
         val z = zoomFor(ci)
         val job = NightJob(ci, jpegOrientation(ci), base, rawEnabled && z == 1, n, extraGain.toFloat(),
-            timeoutMs = n * frameMs + 6000L, startMs = SystemClock.elapsedRealtime(), night = night, zoom = z)
+            timeoutMs = n * (frameMs + if (astro) 500L else 0L) + 6000L, startMs = SystemClock.elapsedRealtime(),
+            night = night, zoom = z, astro = astro)
 
         try {
             val reqs = (0 until n).map {
@@ -822,8 +862,9 @@ class CameraController(private val context: Context, private val listener: Camer
                 b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
                 b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
                 b.set(CaptureRequest.SENSOR_FRAME_DURATION, exp)
-                // Odağı kilitle: kareler arasında odak kaymasın
-                val focus = settings.focusDiopters ?: lastFocus
+                // Odağı kilitle: kareler arasında odak kaymasın. Astro: elle odak yoksa sonsuz (karanlıkta
+                // otomatik odak tutmaz)
+                val focus = settings.focusDiopters ?: if (astro) 0f else lastFocus
                 if (ci.afAvailable && focus != null) {
                     b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                     b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
@@ -832,7 +873,9 @@ class CameraController(private val context: Context, private val listener: Camer
                 }
                 b.set(CaptureRequest.CONTROL_AWB_MODE, settings.awbMode)
                 b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                if (ci.ois) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                // Sehpada OIS kapalı: titreme yokken kendisi görüntüyü kaydırabilir
+                if (ci.ois) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    if (astro) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
                 if (ci.shadingMap) b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                 applyZoom(b, ci)   // önizleme çekim sırasında 1x'e sıçramasın
                 b.setTag(NightTag(job))

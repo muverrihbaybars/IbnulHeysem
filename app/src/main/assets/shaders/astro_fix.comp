@@ -1,0 +1,48 @@
+// Astro (v0.8): haritadaki kusurlu pikselleri RAW karenin içinde, hizalama ve birleştirmeden önce düzeltir.
+// Gökyüzü hizalanınca sıcak pikseller her karede başka bir yere düşer; birleştirmeden önce silinmezlerse
+// yıldızların hareketi yönünde noktalı iz bırakırlar. Değer, aynı renkteki kusursuz 4 yakın komşunun
+// (yoksa 4 çapraz komşunun) ortalamasıdır. Kusursuz pikseller yalnız okunur, kusurlular yalnız yazılır;
+// iki piksel aynı 32 bitlik sözcükte olduğu için yazma atomik (atomicAnd + atomicOr) yapılır.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) buffer Raw { uint raw[]; };
+layout(binding = 0) uniform highp sampler2D uMask;
+uniform ivec2 uSize;        // dörtlü boyut
+uniform int uStride;
+
+float rawAt(ivec2 q) { int i = q.y * uStride + q.x; return rawPx(i, raw[i >> 1]); }
+
+bool bad(ivec2 q, int k) { return texelFetch(uMask, q >> 1, 0)[k] > 0.5; }
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    vec4 m = texelFetch(uMask, p, 0);
+    if (max(max(m.x, m.y), max(m.z, m.w)) < 0.5) return;
+    ivec2 rs = uSize * 2;
+    for (int k = 0; k < 4; k++) {
+        if (m[k] < 0.5) continue;
+        ivec2 c = p * 2 + ivec2(k & 1, k >> 1);
+        float s = 0.0, n = 0.0;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int j = 0; j < 4; j++) {
+                ivec2 d = pass == 0
+                    ? ivec2(j == 0 ? -2 : (j == 1 ? 2 : 0), j == 2 ? -2 : (j == 3 ? 2 : 0))
+                    : ivec2((j & 1) == 0 ? -2 : 2, j < 2 ? -2 : 2);
+                ivec2 q = c + d;
+                if (q.x < 0 || q.y < 0 || q.x >= rs.x || q.y >= rs.y || bad(q, k)) continue;
+                s += rawAt(q); n += 1.0;
+            }
+            if (n > 0.0) break;
+        }
+        if (n == 0.0) continue;
+        uint val = uint(clamp(s / n + 0.5, 0.0, 65535.0));
+        int i = c.y * uStride + c.x;
+        if ((i & 1) == 0) {
+            atomicAnd(raw[i >> 1], 0xFFFF0000u);
+            atomicOr(raw[i >> 1], val);
+        } else {
+            atomicAnd(raw[i >> 1], 0x0000FFFFu);
+            atomicOr(raw[i >> 1], val << 16);
+        }
+    }
+}

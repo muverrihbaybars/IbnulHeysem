@@ -1,0 +1,68 @@
+// Astro (v0.8): sıcak/ölü piksel haritası, birden çok kareden.
+// Uzun pozlamada sıcak piksel çoktur ve sensörde sabit yerdedir; yıldızlar ise gökyüzü döndüğü için
+// kareden kareye kayar. Tek karede ikisi de "komşularından çok parlak tek nokta" gibi görünür, bu
+// yüzden bir piksel ancak adayların en az uNeed tanesinde aynı yerde aykırıysa kusurlu sayılır.
+// Ayrıca yalnız bir pikselde toplanmış olmalı: yıldız ışığı yandaki (başka renkten) piksellere de
+// yayılır, sıcak piksel yayılmaz (bitişik 4 pikselin en büyüğünün uIsolate katından parlak).
+// Çıktı dörtlü başına rgba8: kanal k = 2x2 konum (0 sol üst, 1 sağ üst, 2 sol alt, 3 sağ alt), 1 = kusurlu.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer R0 { uint r0[]; };
+layout(std430, binding = 1) readonly buffer R1 { uint r1[]; };
+layout(std430, binding = 2) readonly buffer R2 { uint r2[]; };
+layout(std430, binding = 3) readonly buffer R3 { uint r3[]; };
+layout(rgba8, binding = 0) writeonly uniform highp image2D outMask;
+uniform ivec2 uSize;        // dörtlü boyut (RAW / 2)
+uniform int uStride;        // satır adımı (16 bit birimi), bütün karelerde aynı
+uniform int uCount;         // kare sayısı (2–4)
+uniform int uNeed;          // kusurlu sayılmak için gereken aykırı kare sayısı
+uniform vec4 uBlack[4];
+uniform float uInvRange[4];
+uniform float uRatio;       // aynı renkteki 8 komşunun en büyüğünün kaç katı
+uniform float uFloor;       // mutlak eşik (normalleştirilmiş)
+uniform float uIsolate;     // bitişik 4 pikselin en büyüğünün kaç katı
+
+float V(int f, ivec2 q) {
+    int i = q.y * uStride + q.x;
+    uint w;
+    if (f == 0) w = r0[i >> 1];
+    else if (f == 1) w = r1[i >> 1];
+    else if (f == 2) w = r2[i >> 1];
+    else w = r3[i >> 1];
+    return (rawPx(i, w) - uBlack[f][(q.y & 1) * 2 + (q.x & 1)]) * uInvRange[f];
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    ivec2 rs = uSize * 2;
+    vec4 outV = vec4(0.0);
+    for (int k = 0; k < 4; k++) {
+        ivec2 c = p * 2 + ivec2(k & 1, k >> 1);
+        int hits = 0;
+        for (int f = 0; f < 4; f++) {
+            if (f >= uCount) break;
+            float v = V(f, c);
+            float mx = -1.0e9, mn = 1.0e9;
+            for (int dy = -2; dy <= 2; dy += 2) {
+                for (int dx = -2; dx <= 2; dx += 2) {
+                    if (dx == 0 && dy == 0) continue;
+                    ivec2 q = c + ivec2(dx, dy);
+                    if (q.x < 0 || q.y < 0 || q.x >= rs.x || q.y >= rs.y) continue;
+                    float n = V(f, q);
+                    mx = max(mx, n); mn = min(mn, n);
+                }
+            }
+            float ma = -1.0e9;
+            for (int j = 0; j < 4; j++) {
+                ivec2 q = c + ivec2(j == 0 ? -1 : (j == 1 ? 1 : 0), j == 2 ? -1 : (j == 3 ? 1 : 0));
+                if (q.x < 0 || q.y < 0 || q.x >= rs.x || q.y >= rs.y) continue;
+                ma = max(ma, V(f, q));
+            }
+            bool hot = v > max(mx, 0.0) * uRatio + uFloor && v > max(ma, 0.0) * uIsolate + uFloor;
+            bool dead = v * uRatio + uFloor < mn;
+            if (hot || dead) hits++;
+        }
+        outV[k] = hits >= uNeed ? 1.0 : 0.0;
+    }
+    imageStore(outMask, p, outV);
+}

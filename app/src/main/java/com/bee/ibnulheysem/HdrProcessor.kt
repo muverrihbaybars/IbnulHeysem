@@ -131,6 +131,8 @@ class NightJob(
     startMs: Long,
     val night: Boolean = true,
     zoom: Int = 1,
+    /** Astro (v0.8): sehpada uzun pozlamalı kareler; sıcak piksel haritası ve gökyüzü hareket modeli. */
+    val astro: Boolean = false,
 ) : Shot(info, rotation, baseName, saveDng, startMs, zoom) {
     val queue = java.util.concurrent.LinkedBlockingQueue<RawFrame>()
     val failed = java.util.concurrent.atomic.AtomicInteger(0)
@@ -138,7 +140,7 @@ class NightJob(
     @Volatile var captureEnded = false
     private val lock = Object()
     private var cancelled = false
-    override val label get() = (if (night) "Gece" else "${info.kind.label} HDR+") + if (zoom == 2) " 2x" else ""
+    override val label get() = (if (astro) "Astro" else if (night) "Gece" else "${info.kind.label} HDR+") + if (zoom == 2) " 2x" else ""
 
     val isCancelled get() = synchronized(lock) { cancelled }
 
@@ -258,15 +260,31 @@ class HdrProcessor(private val context: Context) {
         const val SR_MIN_CONF = 0.02f      // dokusuz (güvensiz) karolarda modelin kaydırması kullanılır
         const val ZOOM_SHARPEN = 1.0f      // 2x çekimde keskinleştirme çarpanı (lensin değerine göre)
 
+        // Astro (v0.8). Sentetik sınama (6 kare, kare başına 0,4–7,4 px gökyüzü kayması, 300 sıcak piksel,
+        // yer sabit): gece yolunda sondaki sıcak piksel temizliği yıldızların %23–43'ünü siliyordu (yıldız
+        // da tek parlak nokta); astro yolunda kayıp %0, yıldız akısı 0,59 → 0,94, güçlü sıcak piksellerin
+        // %98'i yakalanıyor, gürültü 2,25 kat az (üst sınır 2,45).
+        // Sıcak piksel haritası: ilk adaylarda (en çok 4) aynı yerde aykırı + bitişik piksellere yayılmamış.
+        const val ASTRO_RATIO = 1.5f       // aynı renkteki 8 komşunun en büyüğünün katı
+        const val ASTRO_FLOOR = 0.004f     // mutlak eşik (beyaz = 1)
+        const val ASTRO_ISOLATE = 4f       // bitişik 4 pikselin en büyüğünün katı (yıldız ışığı yana yayılır; σ 0,5 px yıldız korunuyor)
+        // Gökyüzü hareket modeli (karo kaydırmalarına afin model; yer sabit kalır)
+        const val ASTRO_HIST_R = 64        // kaydırma çizelgesi yarıçapı (gri piksel)
+        const val ASTRO_SEED_MIN = 0.02f   // "gök kayıyor" demek için sıfırdan uzak tepedeki karo payı
+        const val ASTRO_INLIER_MIN = 0.03f // modele 1 px'ten yakın karo payı (azsa model kullanılmaz)
+        const val ASTRO_KEEP = 1.5f        // modele bu kadar yakın karo modelin kaydırmasını alır
+        const val ASTRO_STATIC = 1         // kaydırması bu kadar küçük karo (gök kayarken) sabit yer sayılır
+
         private val NIGHT_SHADERS = setOf("clear", "wiener", "sharp")
+        private val ASTRO_SHADERS = setOf("astro_mask", "astro_fix")
         private val DENOISE_SHADERS = setOf("dn_prep", "dn_luma", "dn_chroma")
         private val SR_SHADERS = setOf("align_sub", "sr_hot", "sr_merge", "sr_norm")
         /** Derlenemezse yalnız ilgili özellik kapanır (çekim yine çalışır). */
-        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS +
+        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS + ASTRO_SHADERS +
             setOf("hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
             "dng", "hotpix", "prep", "demosaic", "output", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up",
-            "dn_prep", "dn_luma", "dn_chroma", "align_sub", "sr_hot", "sr_merge", "sr_norm")
+            "dn_prep", "dn_luma", "dn_chroma", "align_sub", "sr_hot", "sr_merge", "sr_norm", "astro_mask", "astro_fix")
 
         /**
          * 2x yakınlaştırmada kullanılan orta bölge (tam RAW koordinatı): x, y, genişlik, yükseklik.
@@ -317,6 +335,9 @@ class HdrProcessor(private val context: Context) {
         private set
     /** Süper çözünürlük shader'larından biri derlenemediyse hata metni (2x çekim kırpılıp büyütülür). */
     @Volatile var srError: String? = null
+        private set
+    /** Astro shader'larından biri derlenemediyse hata metni (astro kapalı, gece modu çalışır). */
+    @Volatile var astroError: String? = null
         private set
     /** GPU sorununda telefona kaydedilecek ayrıntılı rapor (yoksa null). */
     @Volatile var gpuReport: String? = null
@@ -431,6 +452,9 @@ class HdrProcessor(private val context: Context) {
         if (errors.keys.any { it in NIGHT_SHADERS }) {
             nightError = "Gece modu shader'ı derlenemedi (${errors.keys.filter { it in NIGHT_SHADERS }.joinToString()})"
         }
+        if (errors.keys.any { it in ASTRO_SHADERS }) {
+            astroError = "Astro shader'ı derlenemedi (${errors.keys.filter { it in ASTRO_SHADERS }.joinToString()})"
+        }
         if (errors.keys.any { it in SR_SHADERS }) {
             srError = "Süper çözünürlük shader'ı derlenemedi (${errors.keys.filter { it in SR_SHADERS }.joinToString()})"
         }
@@ -474,6 +498,8 @@ class HdrProcessor(private val context: Context) {
     private fun u1f(u: String, a: Float) = GLES20.glUniform1f(loc(u), a)
     private fun u2f(u: String, a: Float, b: Float) = GLES20.glUniform2f(loc(u), a, b)
     private fun u4f(u: String, v: FloatArray) = GLES20.glUniform4f(loc(u), v[0], v[1], v[2], v[3])
+    private fun u4fv(u: String, v: FloatArray) = GLES20.glUniform4fv(loc(u), v.size / 4, v, 0)
+    private fun u1fv(u: String, v: FloatArray) = GLES20.glUniform1fv(loc(u), v.size, v, 0)
     private fun uMat3RowMajor(u: String, m: FloatArray) = GLES20.glUniformMatrix3fv(loc(u), 1, true, m, 0)
 
     private fun dispatch(w: Int, h: Int, local: Int = 16) {
@@ -741,11 +767,14 @@ class HdrProcessor(private val context: Context) {
             val refIdx = sharpest(cand)
             val ref = cand[refIdx]
             pending.remove(ref)
-            Log.i(TAG, "Gece: ${cand.size} aday, referans $refIdx, netlik ölçümü ${SystemClock.elapsedRealtime() - t0} ms")
+            Log.i(TAG, "${job.label}: ${cand.size} aday, referans $refIdx, netlik ölçümü ${SystemClock.elapsedRealtime() - t0} ms")
+
+            // Astro: adaylardan sıcak piksel haritası (her kare birleştirilmeden önce düzeltilir)
+            val hot = if (job.astro) astroMask(cand) else 0
 
             // 3) Kalan adaylar ve gelen kareler sırayla birleştirilir
             val out = process(job, ref, emptyList(), next = { next() }, onStreamEnd = { endStream() },
-                wiener = true, extraGain = job.extraGain)
+                wiener = true, extraGain = job.extraGain, hotMask = hot)
             if (full && job.note == null) job.note = "GPU belleği doldu"
             Log.i(TAG, "Gece: kameradan $arrived, GPU'ya $received, birleştirilen ${job.mergedCount}")
             return out
@@ -753,6 +782,119 @@ class HdrProcessor(private val context: Context) {
             job.drain()
             freeAll()
         }
+    }
+
+    /**
+     * Astro: sıcak/ölü piksel haritası (dörtlü başına rgba8, 1 = kusurlu). Adayların en az
+     * (n-1)'inde (2 karede ikisinde) aynı yerde, yana yayılmamış aykırı piksel kusurlu sayılır.
+     */
+    private fun astroMask(ups: List<Up>): Int {
+        val u0 = ups[0]
+        val qw = u0.w / 2; val qh = u0.h / 2
+        val c = ups.size.coerceAtMost(4)
+        val mask = newTexture(qw, qh, GLES30.GL_RGBA8)
+        val black = FloatArray(16); val inv = FloatArray(4)
+        use("astro_mask")
+        for (i in 0 until 4) {
+            val u = ups[minOf(i, c - 1)]
+            bindSsbo(i, u.buf)
+            for (k in 0..3) black[i * 4 + k] = u.meta.black[k]
+            inv[i] = 1f / u.meta.range
+        }
+        bindImage(0, mask, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA8)
+        u2i("uSize", qw, qh); u1i("uStride", u0.stride); u1i("uCount", c); u1i("uNeed", if (c >= 3) c - 1 else c)
+        u4fv("uBlack", black); u1fv("uInvRange", inv)
+        u1f("uRatio", ASTRO_RATIO); u1f("uFloor", ASTRO_FLOOR); u1f("uIsolate", ASTRO_ISOLATE)
+        dispatch(qw, qh)
+        glCheck("astro sıcak piksel haritası")
+        Log.i(TAG, "Astro: sıcak piksel haritası $c kareden")
+        return mask
+    }
+
+    /** Astro: haritadaki kusurlu pikselleri karenin kendi tamponunda düzeltir. */
+    private fun astroFix(u: Up, mask: Int) {
+        use("astro_fix")
+        bindSsbo(0, u.buf); bindSampler(0, mask)
+        u2i("uSize", u.w / 2, u.h / 2); u1i("uStride", u.stride)
+        dispatch(u.w / 2, u.h / 2)
+    }
+
+    /**
+     * Astro: gökyüzü hareket modeli. Sehpada yer durur, gökyüzü (Dünya döndüğü için) her karede birkaç
+     * piksel kayar ve hafifçe döner. Karanlık gökte karoların çoğu yalnız gürültü içerir; bunların
+     * eşleştirmesi rastgeledir. Kaydırma çizelgesinde sıfırdan uzak en kalabalık tepe gökyüzünün
+     * kaymasıdır (yoksa gök kaymıyor, tepe sıfırdadır); oradan başlayarak karolara afin model oturtulur.
+     * Modele yakın karolar ve gürültü karoları modelin kaydırmasını alır; gök kayarken sıfırda kalan
+     * (yer) karolar kendi kaydırmasını korur. Model zayıfsa (az uyumlu karo) kaydırmalar değişmez.
+     * [al]: karo başına (x, y) tam sayı kaydırma (gri piksel), yerinde değiştirilir.
+     */
+    private fun fitSky(al: IntArray, tw: Int, th: Int, tile: Int): String {
+        val n = tw * th
+        val R = ASTRO_HIST_R
+        val S = 2 * R + 1
+        val hist = IntArray(S * S)
+        for (i in 0 until n) {
+            val dx = al[2 * i]; val dy = al[2 * i + 1]
+            if (kotlin.math.abs(dx) <= R && kotlin.math.abs(dy) <= R) hist[(dy + R) * S + dx + R]++
+        }
+        var b0 = 0; var c0 = -1; var b1 = 0; var c1 = -1
+        for (y in 0 until S) for (x in 0 until S) {
+            var sum = 0
+            for (j in -1..1) for (k in -1..1) {
+                val yy = y + j; val xx = x + k
+                if (yy in 0 until S && xx in 0 until S) sum += hist[yy * S + xx]
+            }
+            if (sum > c0) { c0 = sum; b0 = y * S + x }
+            if (maxOf(kotlin.math.abs(x - R), kotlin.math.abs(y - R)) > 2 && sum > c1) { c1 = sum; b1 = y * S + x }
+        }
+        val moving = c1 >= maxOf(12f, ASTRO_SEED_MIN * n)
+        val seed = if (moving) b1 else b0
+        val fx = DoubleArray(n) { al[2 * it].toDouble() }
+        val fy = DoubleArray(n) { al[2 * it + 1].toDouble() }
+        val px = DoubleArray(n) { (it % tw) * tile + tile / 2.0 - 0.5 }
+        val py = DoubleArray(n) { (it / tw) * tile + tile / 2.0 - 0.5 }
+        val mxs = px.average(); val mys = py.average()
+        var sc = 0.0
+        for (i in 0 until n) sc += (px[i] - mxs) * (px[i] - mxs)
+        sc = kotlin.math.sqrt(sc / n).coerceAtLeast(1.0)
+        val u = DoubleArray(n) { (px[it] - mxs) / sc }
+        val v = DoubleArray(n) { (py[it] - mys) / sc }
+        val mx = DoubleArray(n) { (seed % S - R).toDouble() }
+        val my = DoubleArray(n) { (seed / S - R).toDouble() }
+        val ax = DoubleArray(3); val ay = DoubleArray(3)
+        for (thr in doubleArrayOf(2.0, 3.0, 3.0, 2.0, 1.5)) {
+            val m = DoubleArray(9); val bx = DoubleArray(3); val by = DoubleArray(3)
+            var cnt = 0
+            for (i in 0 until n) {
+                if (kotlin.math.hypot(fx[i] - mx[i], fy[i] - my[i]) > thr) continue
+                cnt++
+                val r = doubleArrayOf(1.0, u[i], v[i])
+                for (a in 0..2) {
+                    for (b in 0..2) m[a * 3 + b] += r[a] * r[b]
+                    bx[a] += r[a] * fx[i]; by[a] += r[a] * fy[i]
+                }
+            }
+            if (cnt < 12) return "gök modeli yok (az karo)"
+            if (!solve3(m, bx, ax) || !solve3(m, by, ay)) return "gök modeli yok (tekil)"
+            for (i in 0 until n) {
+                mx[i] = ax[0] + ax[1] * u[i] + ax[2] * v[i]
+                my[i] = ay[0] + ay[1] * u[i] + ay[2] * v[i]
+            }
+        }
+        var inl = 0
+        for (i in 0 until n) if (kotlin.math.hypot(fx[i] - mx[i], fy[i] - my[i]) <= 1.0) inl++
+        if (inl < maxOf(30f, ASTRO_INLIER_MIN * n)) return "gök modeli zayıf ($inl/$n karo uyumlu)"
+        var kept = 0
+        for (i in 0 until n) {
+            val near = kotlin.math.hypot(fx[i] - mx[i], fy[i] - my[i]) <= ASTRO_KEEP
+            val static = kotlin.math.abs(al[2 * i]) <= ASTRO_STATIC && kotlin.math.abs(al[2 * i + 1]) <= ASTRO_STATIC &&
+                kotlin.math.hypot(mx[i], my[i]) > ASTRO_STATIC + 1
+            if (near || !static) {
+                al[2 * i] = Math.round(mx[i]).toInt(); al[2 * i + 1] = Math.round(my[i]).toInt()
+            } else kept++
+        }
+        return String.format(Locale.US, "gök %s, öteleme (%.1f, %.1f) gri px, %d/%d karo uyumlu, %d karo sabit (yer)",
+            if (moving) "kayıyor" else "durgun", ax[0], ay[0], inl, n, kept)
     }
 
     /** Her karenin gri görüntüsündeki gradyan enerjisi; en yüksek olanın indeksi. */
@@ -798,7 +940,7 @@ class HdrProcessor(private val context: Context) {
      * Birleştirme sırasında GPU belleği biterse hata verilmez: o ana kadar birleştirilen karelerle devam edilir.
      */
     private fun process(job: Shot, refUp: Up, initial: List<Up>, next: () -> Up?, onStreamEnd: () -> Unit,
-                        wiener: Boolean, extraGain: Float, dark: Up? = null): HdrOutput {
+                        wiener: Boolean, extraGain: Float, dark: Up? = null, hotMask: Int = 0): HdrOutput {
         val tUp = SystemClock.elapsedRealtime()
         val W = refUp.w
         val H = refUp.h
@@ -809,6 +951,7 @@ class HdrProcessor(private val context: Context) {
         val refRes = refUp.result
         job.refResult = refRes
         val zoomed = job.zoom == 2 && (refUp.w < refUp.fullW || refUp.h < refUp.fullH)
+        val astro = (job as? NightJob)?.astro == true
         // Süper çözünürlük: 2x HDR+ (gece/makro Wiener yolu kırpılıp büyütülür)
         val sr = zoomed && !wiener && SR_SHADERS.all { it in programs }
         job.superRes = sr
@@ -942,7 +1085,22 @@ class HdrProcessor(private val context: Context) {
             }
         }
 
+        var merged = 1
+        // Astro: aynı haritayla bütün kareler hizalamadan önce düzeltilir
+        val alHost = if (astro) IntArray(nt * 2) else null
+        val alBytes = if (astro) ByteBuffer.allocateDirect(nt * 8).order(ByteOrder.nativeOrder()) else null
+        var skyLog = ""
+        fun skyModel() {
+            mapBuffer(aligns[0], nt * 8) { it.asIntBuffer().get(alHost!!) }
+            skyLog = fitSky(alHost!!, tiles[0][0], tiles[0][1], TILE[0])
+            alBytes!!.clear(); alBytes.asIntBuffer().put(alHost); alBytes.position(0)
+            GLES20.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, aligns[0])
+            GLES20.glBufferSubData(GLES31.GL_SHADER_STORAGE_BUFFER, 0, nt * 8, alBytes)
+            Log.i(TAG, "Astro kare ${merged + 1}: $skyLog")
+        }
+
         // Referans
+        if (hotMask != 0) astroFix(refUp, hotMask)
         pyramid(refUp, gRef)
         if (sr) {
             // Sıcak/ölü piksel haritası (sensörde sabit: bütün karelerde aynı harita)
@@ -969,14 +1127,15 @@ class HdrProcessor(private val context: Context) {
         glCheck("başlangıç")
 
         // Diğer kareler: hizala, birleştir, sil
-        var merged = 1
         var stop = false
         fun mergeOne(u: Up) {
             try {
                 if (stop) return
+                if (hotMask != 0) astroFix(u, hotMask)
                 pyramid(u, gAlt)
                 align()
                 if (sr) alignSub()
+                if (astro) skyModel()
                 GLES20.glFinish()
                 if (oomPending("hizalama, kare ${merged + 1}")) { stop = true; return }
                 if (sr) {
@@ -1005,6 +1164,7 @@ class HdrProcessor(private val context: Context) {
         while (!stop) mergeOne(next() ?: break)
         onStreamEnd()
         deleteBuffer(refUp.buf)
+        if (hotMask != 0) deleteTexture(hotMask)
         if (stop) job.note = "GPU belleği doldu, $merged kareyle devam edildi"
         val n = merged
         job.mergedCount = n
@@ -1086,7 +1246,8 @@ class HdrProcessor(private val context: Context) {
         var clean = newBuffer(fqw.toLong() * fqh * 16)
         use("hotpix")
         bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(5, clean)
-        u2i("uSize", fqw, fqh); u1f("uNorm", norm); u1f("uRatio", HOT_RATIO); u1f("uFloor", HOT_FLOOR)
+        // Astro: kusurlu pikseller karelerde düzeltildi; burada tek noktalık temizlik yıldızları silerdi
+        u2i("uSize", fqw, fqh); u1f("uNorm", norm); u1f("uRatio", if (hotMask != 0) 1.0e9f else HOT_RATIO); u1f("uFloor", HOT_FLOOR)
         dispatch(fqw, fqh)
         deleteBuffer(acc)
         glCheck("sıcak piksel")
