@@ -1,0 +1,32 @@
+// Mor saçak (eksenel renk sapması) bastırma, 1. geçiş (v0.10): parlak kaynağa yakınlık, yatay yön.
+// Parlaklık b = smoothstep(0,6·T, 0,95·T, dörtlünün yeşili); T: normal pozlamanın beyaz düzeyi.
+// Yeşil kullanılır: saçak yapan kaynaklar beyaza yakın ışıklardır; mor neon, mavi LED gibi renkli bir
+// ışıkta yalnız kırmızı/mavi yanar, yeşil düşük kalır ve kaynağın kendi rengi korunur.
+// Yakınlık, uzaklıkla azalan ağırlıklı en büyük değerdir: f(d) = 1 (|d| ≤ r/2), r + 1'de 0.
+// Ağırlık f(dx)·f(dy) çarpım olduğu için iki yöne ayrılabilir; dikey geçiş pf_fix.comp'ta.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) readonly buffer Src { vec4 src[]; };
+layout(std430, binding = 4) writeonly buffer Hor { float hor[]; };
+uniform ivec2 uSize;    // dörtlü boyutu
+uniform float uBright;  // T
+uniform int uRad;       // r (dörtlü)
+uniform ivec4 uPos;     // renk → dörtlü içindeki konum (R, G_çift, G_tek, B)
+
+float fall(int d) {
+    float r = float(uRad);
+    return clamp((r + 1.0 - abs(float(d))) / (0.5 * r + 1.0), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= uSize.x || q.y >= uSize.y) return;
+    int row = q.y * uSize.x;
+    float best = 0.0;
+    for (int d = -uRad; d <= uRad; d++) {
+        int x = clamp(q.x + d, 0, uSize.x - 1);
+        vec4 v = src[row + x];
+        float m = max(v[uPos.y], v[uPos.z]);
+        best = max(best, fall(d) * smoothstep(0.6 * uBright, 0.95 * uBright, m));
+    }
+    hor[row + q.x] = best;
+}

@@ -48,6 +48,8 @@ abstract class Shot(
     @Volatile var distortionFixed = false
     /** Bitirmede yanal renk sapması düzeltildi: "ölçüldü" ya da "önceki çekimden" (null: düzeltilmedi). */
     @Volatile var caFixed: String? = null
+    /** Bitirmede mor saçak bastırıldı (etkilenen dörtlü sayısı; 0: bastırılmadı). */
+    @Volatile var fringeFixed = 0
     /** 2x çekim süper çözünürlükle birleştirildi (değilse kırpılıp büyütüldü). */
     @Volatile var superRes = false
     abstract val label: String
@@ -295,6 +297,30 @@ class HdrProcessor(private val context: Context) {
         const val CA_MIN = 0.15f           // her yerde bundan küçük kayma düzeltilmez
         const val CA_CUBIC_X = 0.55f       // kübik terim için uyumlu karoların erişmesi gereken uzaklık (x)
 
+        // Mor saçak (eksenel renk sapması) bastırma (v0.10). Lens kırmızıyı ve maviyi yeşilden farklı
+        // uzaklığa odaklar; beyaza yakın parlak kaynağın (lamba, pencere, gökyüzüne karşı dal) karanlık
+        // tarafında birkaç piksellik mor-mavi saçak olur. Kaynağa yakın, karanlık, mor-mavi tonlu pikselde
+        // kırmızı ve mavi keskin kanala (yeşil) doğru çekilir (pf_near, pf_vert, pf_fix). Aynı ton saçak
+        // menzilinin dışında da sürüyorsa nesnenin kendi rengidir, dokunulmaz. Astroda kapalı (yıldız renkleri).
+        // Sentetik sınama (mavi σ 2,2 + %25 σ 5,5 px, kırmızı σ 1,6 + %15 σ 4 px): saçak 82 → 28 (demozaiğin
+        // kendi kenar hatası 16; giderilebilir kısmın %83'ü); mor/lacivert nesne, mavi gök, mor neon, mavi
+        // LED ve saçaksız (ideal lens) görüntü değişmedi.
+        const val PF_RADIUS = 6            // parlak kaynaktan en çok uzaklık (dörtlü; süper çözünürlükte 2 katı)
+        const val PF_BRIGHT = 1f           // parlak kaynak: yeşil, normal pozlamanın beyaz düzeyine göre (0,6–0,95)
+        const val PF_HUE_LO0 = -0.45f      // t = (R-G)/(B-G): -0,45 → -0,2 arası açılır (gökyüzü t < -1)
+        const val PF_HUE_LO1 = -0.2f
+        const val PF_HUE_HI0 = 1.3f        // 1,3 → 2 arası kapanır (kırmızıya yakın mor korunur)
+        const val PF_HUE_HI1 = 2f
+        const val PF_SAT0 = 0.15f          // (B-G)/B: 0,15 → 0,4 arası tam güce çıkar
+        const val PF_SAT1 = 0.4f
+        const val PF_DARK0 = 0.35f         // yeşil / beyaz düzeyi: 0,35'e kadar tam güç, 0,8'de sıfır
+        const val PF_DARK1 = 0.8f
+        const val PF_NOISE_K = 1.5f        // gürültü tabanı (beklenen mavi gürültüsünün katı)
+        const val PF_OBJ0 = 0.35f          // nesne denetimi: uzaktaki mavi fazlası / pikseldeki, 0,35 → 0,7
+        const val PF_OBJ1 = 0.7f
+        const val PF_FAR_NEAR = 0.1f       // yakınlığı bundan az: saçak menzili dışında (dokunulmaz, örnek alınır)
+        const val PF_REPORT_MIN = 500      // özet satırında "mor saçak bastırıldı" için en az düzeltilen dörtlü (gürültü sayılmasın)
+
         /** Kamera başına son güvenilir tam kare ölçümü (R a1, a3, B a1, a3); ölçülemeyen çekimde kullanılır. */
         private val caCache = HashMap<String, FloatArray>()
 
@@ -303,13 +329,14 @@ class HdrProcessor(private val context: Context) {
         private val DENOISE_SHADERS = setOf("dn_prep", "dn_luma", "dn_chroma")
         private val SR_SHADERS = setOf("align_sub", "sr_hot", "sr_merge", "sr_norm")
         private val CA_SHADERS = setOf("ca_est", "ca_diff", "ca_fix")
+        private val PF_SHADERS = setOf("pf_near", "pf_vert", "pf_fix")
         /** Derlenemezse yalnız ilgili özellik kapanır (çekim yine çalışır). */
-        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS + ASTRO_SHADERS + CA_SHADERS +
+        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS + ASTRO_SHADERS + CA_SHADERS + PF_SHADERS +
             setOf("hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
             "dng", "hotpix", "prep", "demosaic", "output", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up",
             "dn_prep", "dn_luma", "dn_chroma", "align_sub", "sr_hot", "sr_merge", "sr_norm", "astro_mask", "astro_fix",
-            "ca_est", "ca_diff", "ca_fix")
+            "ca_est", "ca_diff", "ca_fix", "pf_near", "pf_vert", "pf_fix")
 
         /**
          * 2x yakınlaştırmada kullanılan orta bölge (tam RAW koordinatı): x, y, genişlik, yükseklik.
@@ -1312,6 +1339,17 @@ class HdrProcessor(private val context: Context) {
         }
         val tCaFix = SystemClock.elapsedRealtime()
 
+        // Mor saçak bastırma (v0.10): gölgeleme, beyaz denge ve yanal renk sapması düzeltmesinden sonra
+        if (!astro && info.profile.purpleFringe > 0f) {
+            val neffPf = (if (wiener) DN_WIENER_EFF * n else 0.7f * n).coerceAtLeast(1f) *
+                (if (dnStrength > 0f) 9f else 1f)   // gürültü azaltma renk gürültüsünü ~3 kat (std) azaltır
+            val cnt = purpleFringe(clean, fqw, fqh, cfa, wb, s.toFloat(), o.toFloat(), neffPf,
+                PF_RADIUS * srcZ, info.profile.purpleFringe)
+            if (cnt == null) { if (job.note == null) job.note = "mor saçak bastırma atlandı" }
+            else job.fringeFixed = cnt
+        }
+        val tPf = SystemClock.elapsedRealtime()
+
         // Demozaik, renk, ton
         val ccm = refRes.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { t ->
             FloatArray(9) { k -> t.getElement(k % 3, k / 3).toFloat() }
@@ -1374,6 +1412,7 @@ class HdrProcessor(private val context: Context) {
         val tEnd = SystemClock.elapsedRealtime()
         Log.i(TAG, "${job.label} $n kare: birleştirme ${tMerge - tUp} ms, gürültü azaltma ${tDnEnd - tDn} ms, " +
             "renk sapması ölçümü ${tCaEnd - tDnEnd} ms, düzeltmesi ${tCaFix - tCaEnd} ms (gölgeleme dahil), " +
+            "mor saçak ${tPf - tCaFix} ms (${job.fringeFixed} dörtlü), " +
             "ton eşleme ${tLtmEnd - tLtm} ms, bitirme ${tEnd - tMerge} ms")
         return HdrOutput(bmp, dng, W, H, n)
     }
@@ -1617,6 +1656,61 @@ class HdrProcessor(private val context: Context) {
         deleteBuffer(dif)
         deleteBuffer(clean)
         return out
+    }
+
+    /**
+     * Mor saçak bastırma ([clean]: gölgeleme ve beyaz dengesi uygulanmış Bayer dörtlüleri, yerinde).
+     * Dönen: belirgin düzeltilen (w > 0,25) dörtlü sayısı; GPU belleği yetmezse null.
+     * [s], [o]: normalleştirilmiş ham sinyalin gürültü modeli; [neff]: etkin kare sayısı.
+     */
+    private fun purpleFringe(clean: Int, qw: Int, qh: Int, cfa: IntArray, wb: FloatArray, s: Float, o: Float,
+                             neff: Float, radius: Int, strength: Float): Int? {
+        if (PF_SHADERS.any { it !in programs }) return null
+        var hor = 0
+        var near = 0
+        var cnt = 0
+        try {
+            clearGlErrors()
+            hor = newBuffer(qw.toLong() * qh * 4)
+            near = newBuffer(qw.toLong() * qh * 4)
+            cnt = newBuffer(16, ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder()))
+        } catch (e: GpuOomException) {
+            Log.w(TAG, "Mor saçak bastırma atlandı", e)
+            if (hor != 0) deleteBuffer(hor)
+            if (near != 0) deleteBuffer(near)
+            clearGlErrors()
+            return null
+        }
+        val pos = IntArray(4).also { p -> for (k in 0..3) p[cfa[k]] = k }
+        // Beyaz düzeyi: kırpılan ham piksel prep.comp'ta en düşük kazanca (genelde yeşil) çekilir
+        val white = PF_BRIGHT * minOf(minOf(wb[0], wb[1]), minOf(wb[2], wb[3]))
+        val wbB = wb[3]
+        use("pf_near")
+        bindSsbo(3, clean); bindSsbo(4, hor)
+        u2i("uSize", qw, qh); u4i("uPos", pos); u1f("uBright", white); u1i("uRad", radius)
+        dispatch(qw, qh)
+        use("pf_vert")
+        bindSsbo(4, hor); bindSsbo(5, near)
+        u2i("uSize", qw, qh); u1i("uRad", radius)
+        dispatch(qw, qh)
+        deleteBuffer(hor)
+        use("pf_fix")
+        bindSsbo(3, clean); bindSsbo(5, near); bindSsbo(6, cnt)
+        u2i("uSize", qw, qh); u4i("uPos", pos); u1f("uBright", white)
+        u1f("uStrength", strength.coerceIn(0f, 1f))
+        u4f("uHue", floatArrayOf(PF_HUE_LO0, PF_HUE_LO1, PF_HUE_HI0, PF_HUE_HI1))
+        u2f("uSat", PF_SAT0, PF_SAT1)
+        u2f("uDark", PF_DARK0, PF_DARK1)
+        val k2 = PF_NOISE_K * PF_NOISE_K / neff
+        u2f("uNoise", k2 * s * wbB, k2 * o * wbB * wbB)
+        u1i("uDist", radius + 2); u2f("uObj", PF_OBJ0, PF_OBJ1); u1f("uFarNear", PF_FAR_NEAR)
+        dispatch(qw, qh)
+        glCheck("mor saçak bastırma")
+        var count = 0
+        mapBuffer(cnt, 4) { count = it.getInt(0) }
+        deleteBuffer(near)
+        deleteBuffer(cnt)
+        return count
     }
 
     /**

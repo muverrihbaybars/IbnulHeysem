@@ -1,0 +1,93 @@
+// Mor saçak (eksenel renk sapması) bastırma, 3. geçiş (v0.10), yerinde.
+// Lens kırmızıyı ve maviyi yeşilden farklı uzaklığa odaklar: yeşil keskinken parlak kaynağın mavi/kırmızı
+// ışığı birkaç piksel yayılır ve karanlık tarafta mor-mavi saçak yapar. Yeşil keskin kanal olduğu için
+// saçakta kırmızı ve mavi yeşile doğru çekilir (yeşil değişmez): C' = G + (1 - w)·(C - G); G, pikselin
+// 4 yeşil komşusunun ortalaması.
+// w = yakınlık · ton · doygunluk · karanlık · (1 - nesne) · güç:
+//   yakınlık: pf_near + pf_vert (parlak kaynağa uzaklıkla azalır)
+//   ton: mavi yeşilden fazla (B > G) ve t = (R-G)/(B-G) mor-mavi aralığında. Gökyüzünde R yeşilden
+//        belirgin düşüktür (t < -1), dışarıda kalır.
+//   doygunluk: (B-G)/B ve gürültü tabanı (rastgele renk gürültüsünü saçak sanıp tek yöne itmesin)
+//   karanlık: yeşil beyaz düzeyine göre düşük (saçak parlak kaynağın karanlık tarafındadır)
+//   nesne: 8 yönde uDist uzaklıkta, saçak menzili dışında kalan (yakınlığı düşük, karanlık) 3x3 örneklerden
+//        biri aynı mavi fazlasını taşıyorsa (B-G)/(B+G) oranı yakın) renk nesnenin kendisidir, saçak değil.
+//        Saçak parlak kaynaktan uzaklaştıkça söner; nesne rengi sönmez.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) buffer Acc { vec4 acc[]; };
+layout(std430, binding = 5) readonly buffer Near { float near[]; };
+layout(std430, binding = 6) buffer Cnt { uint cnt[]; };
+uniform ivec2 uSize;     // dörtlü boyutu
+uniform ivec4 uPos;      // renk → dörtlü içindeki konum (R, G_çift, G_tek, B)
+uniform float uBright;   // beyaz düzeyi
+uniform float uStrength; // 0..1
+uniform vec4 uHue;       // t için: tam açılma uHue.x → uHue.y, kapanma uHue.z → uHue.w
+uniform vec2 uSat;       // (B-G)/B: 0 → 1 geçişi
+uniform vec2 uDark;      // G / beyaz: 1 → 0 geçişi
+uniform vec2 uNoise;     // gürültü tabanı: sqrt(S·G + O) (B-G'nin bunun 1 → 2 katı)
+uniform int uDist;       // nesne denetimi örnek uzaklığı (dörtlü)
+uniform vec2 uObj;       // örnek/piksel mavi fazlası oranı: 0 → 1 geçişi (nesne)
+uniform float uFarNear;  // örneğin yakınlığı bundan azsa saçak menzili dışında
+
+float pix(ivec2 j) {
+    j = clamp(j, ivec2(0), uSize * 2 - 1);
+    return acc[(j.y >> 1) * uSize.x + (j.x >> 1)][(j.x & 1) + 2 * (j.y & 1)];
+}
+// Kırmızı/mavi pikselin yerindeki yeşil: 4 yeşil komşunun ortalaması (dörtlünün iki yeşilinin ortalaması
+// yarım piksel kaymış olur; keskin kenarda Bayer örneklemesi sahte renk farkı yaratır)
+float gAround(ivec2 j) {
+    return 0.25 * (pix(j - ivec2(1, 0)) + pix(j + ivec2(1, 0)) + pix(j - ivec2(0, 1)) + pix(j + ivec2(0, 1)));
+}
+ivec2 site(ivec2 q, int pos) { return q * 2 + ivec2(pos & 1, pos >> 1); }
+
+vec3 rgbAt(ivec2 q) {
+    q = clamp(q, ivec2(0), uSize - 1);
+    vec4 v = acc[q.y * uSize.x + q.x];
+    return vec3(v[uPos.x], 0.5 * (v[uPos.y] + v[uPos.z]), v[uPos.w]);
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= uSize.x || q.y >= uSize.y) return;
+    int i = q.y * uSize.x + q.x;
+    float nr = near[i];
+    // Yakınlığı uFarNear'dan az olan piksellere dokunulmaz: nesne denetiminin örnekleri bunlardır,
+    // yerinde yazarken başka iş parçacığının okuduğu değer değişmesin.
+    if (nr <= uFarNear) return;
+    vec4 v = acc[i];
+    float R = v[uPos.x], B = v[uPos.w];
+    float Gr = gAround(site(q, uPos.x)), Gb = gAround(site(q, uPos.w));
+    float G = 0.5 * (Gr + Gb);
+    float cb = B - Gb;
+    if (cb <= 0.0) return;
+    float cr = R - Gr;
+    float t = cr / cb;
+    float hue = smoothstep(uHue.x, uHue.y, t) * (1.0 - smoothstep(uHue.z, uHue.w, t));
+    float n = sqrt(max(uNoise.x * max(G, 0.0) + uNoise.y, 0.0));
+    float sat = smoothstep(uSat.x, uSat.y, cb / max(B, 1.0e-5)) * smoothstep(n, 2.0 * n, cb);
+    float dark = 1.0 - smoothstep(uDark.x * uBright, uDark.y * uBright, G);
+    float w = nr * hue * sat * dark * uStrength;
+    if (w < 0.01) return;
+
+    // Nesne denetimi
+    float sp = cb / max(B + G, 1.0e-5);
+    float obj = 0.0;
+    for (int k = 0; k < 8; k++) {
+        float a = float(k) * 0.785398;
+        ivec2 c = q + ivec2(round(vec2(cos(a), sin(a)) * float(uDist)));
+        if (c.x < 1 || c.y < 1 || c.x >= uSize.x - 1 || c.y >= uSize.y - 1) continue;
+        if (near[c.y * uSize.x + c.x] > uFarNear) continue;
+        vec3 s = vec3(0.0);
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++) s += rgbAt(c + ivec2(dx, dy));
+        if (s.g > 9.0 * uDark.y * uBright) continue;   // aydınlık yüzey: karşılaştırılamaz
+        float sf = (s.b - s.g) / max(s.b + s.g, 1.0e-5);
+        obj = max(obj, smoothstep(uObj.x, uObj.y, sf / sp));
+    }
+    w = clamp(w * (1.0 - obj), 0.0, 1.0);
+    if (w < 0.01) return;
+    float k = 1.0 - w;
+    v[uPos.x] = Gr + k * cr;
+    v[uPos.w] = Gb + k * cb;
+    acc[i] = v;
+    if (w > 0.25) atomicAdd(cnt[0], 1u);
+}

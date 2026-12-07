@@ -990,6 +990,7 @@ class CameraController(private val context: Context, private val listener: Camer
                     (if (job.superRes) " · süper çözünürlük" else "") +
                     (if (job.distortionFixed && job.info.kind != LensKind.MAIN) " · bozulma düzeltildi" else "") +
                     (job.caFixed?.let { " · renk sapması düzeltildi" + if (it != "ölçüldü") " ($it)" else "" } ?: "") +
+                    (if (job.fringeFixed >= HdrProcessor.PF_REPORT_MIN) " · mor saçak bastırıldı" else "") +
                     (job.note?.let { " · $it" } ?: "")
                 main.post {
                     listener.onPhotoSaved(uri, err)
