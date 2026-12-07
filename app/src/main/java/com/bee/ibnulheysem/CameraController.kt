@@ -141,6 +141,8 @@ class CameraController(private val context: Context, private val listener: Camer
 
     // HDR+: sürekli RAW akışı ve halka tampon (yalnız kamera iş parçacığında)
     val processor = HdrProcessor(context)
+    /** Astro (v0.11): jiroskop (sehpa algılama, kare başına sarsıntı). MainActivity açar/kapatır. */
+    val steady = Steady(context)
     @Volatile var hdrEnabled = true
     @Volatile var nightEnabled = false
     /** Gece modunun astro (sehpa) biçimi: nightEnabled ile birlikte. */
@@ -317,6 +319,12 @@ class CameraController(private val context: Context, private val listener: Camer
     private fun astroCapable(ci: CameraInfo) =
         nightCapable(ci) && processor.astroError == null && ci.profile.astroMaxFrameNs > 0
 
+    /** Önizleme astro biçiminde mi (ASTRO seçili ve bu lenste kullanılabilir). */
+    fun astroPreview(ci: CameraInfo? = info): Boolean {
+        val c = ci ?: return false
+        return nightEnabled && astroEnabled && astroCapable(c)
+    }
+
     /** Astro şu an kullanılamıyorsa nedeni. */
     fun astroBlockReason(): String? {
         val ci = info ?: return "Kamera henüz açılmadı"
@@ -459,6 +467,12 @@ class CameraController(private val context: Context, private val listener: Camer
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
                 afRegions?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, it) }
             }
+            // Astro önizlemesi çekimle aynı odakta (sonsuz): yıldızların netliği önizlemede görülsün,
+            // karanlıkta otomatik odak gidip gelmesin
+            forPreview && astroPreview(ci) -> {
+                b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+            }
             ci.continuousAf -> b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             else -> b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
         }
@@ -476,6 +490,9 @@ class CameraController(private val context: Context, private val listener: Camer
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, settings.evIndex + hdrBiasIndex(ci))
             if (tapActive) aeRegions?.let { b.set(CaptureRequest.CONTROL_AE_REGIONS, it) }
+            // Astro önizlemesi: en yavaş kare hızı, otomatik pozlama karanlıkta daha uzun süre seçebilsin
+            // (ISO × süre çarpımı değişmediği için astro pozlama hesabı etkilenmez)
+            if (forPreview && astroPreview(ci)) ci.slowestFps?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         }
 
         // Beyaz denge
@@ -855,6 +872,15 @@ class CameraController(private val context: Context, private val listener: Camer
         val job = NightJob(ci, jpegOrientation(ci), base, rawEnabled && z == 1, n, extraGain.toFloat(),
             timeoutMs = n * (frameMs + if (astro) 500L else 0L) + 6000L, startMs = SystemClock.elapsedRealtime(),
             night = night, zoom = z, astro = astro)
+        if (astro && ci.realtimeTimestamps && steady.available) {
+            val a = ci.activeArray
+            val corner = (kotlin.math.hypot(a.width().toDouble(), a.height().toDouble()) / 2).toFloat()
+            job.shake = { r ->
+                val t0 = r.get(CaptureResult.SENSOR_TIMESTAMP)
+                val e = r.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                if (t0 == null || e == null) null else steady.shakePx(t0, t0 + e, ci.focalPx, corner)
+            }
+        }
 
         try {
             val reqs = (0 until n).map {

@@ -142,6 +142,11 @@ class NightJob(
     val failed = java.util.concurrent.atomic.AtomicInteger(0)
     /** Kamera bütün istekleri bitirdi (başarılı ya da değil). */
     @Volatile var captureEnded = false
+    /** Astro (v0.11): karenin pozlaması boyunca jiroskopla ölçülen sarsıntı (sensör pikseli; ölçülemezse null). */
+    @Volatile var shake: ((TotalCaptureResult) -> Float?)? = null
+    /** Sarsıntı yüzünden atılan kare sayısı ve kare başına ölçülen değerler (günlük için). */
+    val shaken = java.util.concurrent.atomic.AtomicInteger(0)
+    val shakeValues = java.util.Collections.synchronizedList(ArrayList<Float>())
     private val lock = Object()
     private var cancelled = false
     override val label get() = (if (astro) "Astro" else if (night) "Gece" else "${info.kind.label} HDR+") + if (zoom == 2) " 2x" else ""
@@ -278,6 +283,20 @@ class HdrProcessor(private val context: Context) {
         const val ASTRO_INLIER_MIN = 0.03f // modele 1 px'ten yakın karo payı (azsa model kullanılmaz)
         const val ASTRO_KEEP = 1.5f        // modele bu kadar yakın karo modelin kaydırmasını alır
         const val ASTRO_STATIC = 1         // kaydırması bu kadar küçük karo (gök kayarken) sabit yer sayılır
+        // v0.11: gök/yer ayrımı. Model ortada ASTRO_CLEAR gri px'ten çok kaymışsa yer karoları ayıklanarak
+        // yeniden oturtulur; ASTRO_AMBIG–ASTRO_CLEAR arasında karo kaydırmaları olduğu gibi kalır.
+        // Sınır karolarında piksel başına kaydırma (astro_seg): (2r+1)² pencerede fark ASTRO_SEG_MARGIN
+        // gürültü biriminden belirgin az olan varsayım. Sentetik sınama (6 kare, 0,8–7,4 px/kare, ağaçlı ufuk):
+        // ufka 32 px içindeki gökte gürültü azalması 1,70–1,72 → 1,79–1,84 kat, yerde 2,00–2,14 → 2,11–2,20,
+        // ufka yakın yıldızların akısı 0,74–0,82 → 0,86–0,88 (3,7 ve 7,4 px/kare); uzak bölgeler değişmedi.
+        // Sarsıntılı kare (v0.11, jiroskop): pozlama boyunca görüntü bu kadar sensör pikselinden çok oynadıysa
+        // ve önceki karelerin ortancasının ASTRO_SHAKE_REL katını aştıysa kare atılır
+        const val ASTRO_SHAKE_PX = 4f
+        const val ASTRO_SHAKE_REL = 2.5f
+        const val ASTRO_CLEAR = 2.0
+        const val ASTRO_AMBIG = 0.8
+        const val ASTRO_SEG_RADIUS = 1
+        const val ASTRO_SEG_MARGIN = 1.5f
 
         // Yanal renk sapması düzeltmesi (v0.9). Lens kırmızıyı ve maviyi yeşilden biraz farklı büyütür;
         // kayma optik merkezden uzaklaştıkça büyür: δ(x) = a1·x + a3·x³ (x = r / köşe uzaklığı). Camera2 bu
@@ -332,10 +351,10 @@ class HdrProcessor(private val context: Context) {
         private val PF_SHADERS = setOf("pf_near", "pf_vert", "pf_fix")
         /** Derlenemezse yalnız ilgili özellik kapanır (çekim yine çalışır). */
         private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS + ASTRO_SHADERS + CA_SHADERS + PF_SHADERS +
-            setOf("hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
+            setOf("astro_seg", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
             "dng", "hotpix", "prep", "demosaic", "output", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up",
-            "dn_prep", "dn_luma", "dn_chroma", "align_sub", "sr_hot", "sr_merge", "sr_norm", "astro_mask", "astro_fix",
+            "dn_prep", "dn_luma", "dn_chroma", "align_sub", "sr_hot", "sr_merge", "sr_norm", "astro_mask", "astro_fix", "astro_seg",
             "ca_est", "ca_diff", "ca_fix", "pf_near", "pf_vert", "pf_fix")
 
         /**
@@ -739,11 +758,31 @@ class HdrProcessor(private val context: Context) {
             var full = false                 // GPU belleği doldu: yeni kare alınmaz
             var lastArrival = SystemClock.elapsedRealtime()
 
+            /**
+             * Astro: pozlama sırasında telefon sarsıldıysa (dokunma, rüzgâr) kare atılır. Eşik: ASTRO_SHAKE_PX ve
+             * önceki karelerin ortancasının ASTRO_SHAKE_REL katı (jiroskop gürültüsü sehpada da birkaç piksel
+             * gösterebilir; hepsi birden atılmasın). En az 2 kare kalır.
+             */
+            fun shaky(f: RawFrame): Boolean {
+                val px = job.shake?.invoke(f.result) ?: return false
+                val prev = synchronized(job.shakeValues) { job.shakeValues.sorted() }
+                job.shakeValues.add(px)
+                val med = if (prev.size >= 2) prev[prev.size / 2] else 0f
+                val left = job.expected - job.failed.get() - job.shaken.get()
+                if (px > ASTRO_SHAKE_PX && px > ASTRO_SHAKE_REL * med && left > 2) {
+                    job.shaken.incrementAndGet()
+                    Log.i(TAG, String.format(Locale.US, "Astro: kare %d atıldı, sarsıntı %.1f px (ortanca %.1f)", arrived, px, med))
+                    return true
+                }
+                return false
+            }
+
             fun accept(f: RawFrame) {
                 arrived++
                 lastArrival = SystemClock.elapsedRealtime()
                 try {
                     if (full) return
+                    if (shaky(f)) return
                     // Önceki bir işten kalan hata bayrağı bu kareye yüklenmesin
                     clearGlErrors()
                     val up = try {
@@ -828,6 +867,10 @@ class HdrProcessor(private val context: Context) {
             val out = process(job, ref, emptyList(), next = { next() }, onStreamEnd = { endStream() },
                 wiener = true, extraGain = job.extraGain, hotMask = hot)
             if (full && job.note == null) job.note = "GPU belleği doldu"
+            val sh = job.shaken.get()
+            if (sh > 0) job.note = (job.note?.let { "$it · " } ?: "") + "$sh sarsıntılı kare atıldı"
+            if (job.shakeValues.isNotEmpty()) Log.i(TAG, "Astro sarsıntı (px): " +
+                synchronized(job.shakeValues) { job.shakeValues.joinToString { String.format(Locale.US, "%.1f", it) } })
             Log.i(TAG, "Gece: kameradan $arrived, GPU'ya $received, birleştirilen ${job.mergedCount}")
             return out
         } finally {
@@ -871,16 +914,24 @@ class HdrProcessor(private val context: Context) {
         dispatch(u.w / 2, u.h / 2)
     }
 
+    /** Gök modeli sonucu: [ok] ise karo kaydırmaları değiştirildi; [cls] karo başına 1 = yer (kendi kaydırması). */
+    private class SkyFit(val log: String, val ok: Boolean = false, val ax: DoubleArray = DoubleArray(3),
+                         val ay: DoubleArray = DoubleArray(3), val cx: Double = 0.0, val cy: Double = 0.0,
+                         val inv: Double = 1.0, val ground: Int = 0)
+
     /**
      * Astro: gökyüzü hareket modeli. Sehpada yer durur, gökyüzü (Dünya döndüğü için) her karede birkaç
      * piksel kayar ve hafifçe döner. Karanlık gökte karoların çoğu yalnız gürültü içerir; bunların
      * eşleştirmesi rastgeledir. Kaydırma çizelgesinde sıfırdan uzak en kalabalık tepe gökyüzünün
      * kaymasıdır (yoksa gök kaymıyor, tepe sıfırdadır); oradan başlayarak karolara afin model oturtulur.
-     * Modele yakın karolar ve gürültü karoları modelin kaydırmasını alır; gök kayarken sıfırda kalan
-     * (yer) karolar kendi kaydırmasını korur. Model zayıfsa (az uyumlu karo) kaydırmalar değişmez.
+     * v0.11: model ortada ASTRO_CLEAR'dan çok kaymışsa sıfırdaki (yer) karolar ayıklanarak yeniden
+     * oturtulur (yoksa yer karoları modeli sıfıra çekiyordu); ASTRO_AMBIG ile ASTRO_CLEAR arasında gök ile
+     * yer ayrılamaz, karo kaydırmaları olduğu gibi bırakılır (v0.8'de ikisinin ortası kullanılıyordu,
+     * ikisi de 1 px kayıyordu). Modele yakın karolar ve gürültü karoları modelin kaydırmasını alır;
+     * modelden uzak, sıfırda kalan (yer) karolar kendi kaydırmasını korur ([cls] = 1).
      * [al]: karo başına (x, y) tam sayı kaydırma (gri piksel), yerinde değiştirilir.
      */
-    private fun fitSky(al: IntArray, tw: Int, th: Int, tile: Int): String {
+    private fun fitSky(al: IntArray, tw: Int, th: Int, tile: Int, cls: IntArray): SkyFit {
         val n = tw * th
         val R = ASTRO_HIST_R
         val S = 2 * R + 1
@@ -914,39 +965,54 @@ class HdrProcessor(private val context: Context) {
         val mx = DoubleArray(n) { (seed % S - R).toDouble() }
         val my = DoubleArray(n) { (seed / S - R).toDouble() }
         val ax = DoubleArray(3); val ay = DoubleArray(3)
-        for (thr in doubleArrayOf(2.0, 3.0, 3.0, 2.0, 1.5)) {
-            val m = DoubleArray(9); val bx = DoubleArray(3); val by = DoubleArray(3)
-            var cnt = 0
-            for (i in 0 until n) {
-                if (kotlin.math.hypot(fx[i] - mx[i], fy[i] - my[i]) > thr) continue
-                cnt++
-                val r = doubleArrayOf(1.0, u[i], v[i])
-                for (a in 0..2) {
-                    for (b in 0..2) m[a * 3 + b] += r[a] * r[b]
-                    bx[a] += r[a] * fx[i]; by[a] += r[a] * fy[i]
+        /** Modele [thr] içinde kalan karolarla yinelemeli afin oturtma; [noGround]: sıfırdaki karolar dışarıda. */
+        fun fit(thrs: DoubleArray, noGround: Boolean): String? {
+            for (thr in thrs) {
+                val m = DoubleArray(9); val bx = DoubleArray(3); val by = DoubleArray(3)
+                var cnt = 0
+                for (i in 0 until n) {
+                    if (kotlin.math.hypot(fx[i] - mx[i], fy[i] - my[i]) > thr) continue
+                    if (noGround && kotlin.math.abs(al[2 * i]) <= ASTRO_STATIC && kotlin.math.abs(al[2 * i + 1]) <= ASTRO_STATIC) continue
+                    cnt++
+                    val r = doubleArrayOf(1.0, u[i], v[i])
+                    for (a in 0..2) {
+                        for (b in 0..2) m[a * 3 + b] += r[a] * r[b]
+                        bx[a] += r[a] * fx[i]; by[a] += r[a] * fy[i]
+                    }
+                }
+                if (cnt < 12) return "gök modeli yok (az karo)"
+                if (!solve3(m, bx, ax) || !solve3(m, by, ay)) return "gök modeli yok (tekil)"
+                for (i in 0 until n) {
+                    mx[i] = ax[0] + ax[1] * u[i] + ax[2] * v[i]
+                    my[i] = ay[0] + ay[1] * u[i] + ay[2] * v[i]
                 }
             }
-            if (cnt < 12) return "gök modeli yok (az karo)"
-            if (!solve3(m, bx, ax) || !solve3(m, by, ay)) return "gök modeli yok (tekil)"
-            for (i in 0 until n) {
-                mx[i] = ax[0] + ax[1] * u[i] + ax[2] * v[i]
-                my[i] = ay[0] + ay[1] * u[i] + ay[2] * v[i]
-            }
+            return null
+        }
+        fit(doubleArrayOf(2.0, 3.0, 3.0, 2.0, 1.5), false)?.let { return SkyFit(it) }
+        val center = kotlin.math.hypot(ax[0], ay[0])
+        val split = center >= ASTRO_CLEAR
+        if (split) {
+            fit(doubleArrayOf(2.0, 1.5, 1.5), true)?.let { return SkyFit(it) }
+        } else if (center > ASTRO_AMBIG) {
+            return SkyFit(String.format(Locale.US, "gök %.1f gri px kaymış, yerden ayrılamıyor: karo kaydırmaları", center))
         }
         var inl = 0
         for (i in 0 until n) if (kotlin.math.hypot(fx[i] - mx[i], fy[i] - my[i]) <= 1.0) inl++
-        if (inl < maxOf(30f, ASTRO_INLIER_MIN * n)) return "gök modeli zayıf ($inl/$n karo uyumlu)"
+        if (inl < maxOf(30f, ASTRO_INLIER_MIN * n)) return SkyFit("gök modeli zayıf ($inl/$n karo uyumlu)")
         var kept = 0
         for (i in 0 until n) {
             val near = kotlin.math.hypot(fx[i] - mx[i], fy[i] - my[i]) <= ASTRO_KEEP
             val static = kotlin.math.abs(al[2 * i]) <= ASTRO_STATIC && kotlin.math.abs(al[2 * i + 1]) <= ASTRO_STATIC &&
-                kotlin.math.hypot(mx[i], my[i]) > ASTRO_STATIC + 1
+                kotlin.math.hypot(mx[i], my[i]) > ASTRO_KEEP
             if (near || !static) {
                 al[2 * i] = Math.round(mx[i]).toInt(); al[2 * i + 1] = Math.round(my[i]).toInt()
-            } else kept++
+                cls[i] = 0
+            } else { kept++; cls[i] = 1 }
         }
-        return String.format(Locale.US, "gök %s, öteleme (%.1f, %.1f) gri px, %d/%d karo uyumlu, %d karo sabit (yer)",
-            if (moving) "kayıyor" else "durgun", ax[0], ay[0], inl, n, kept)
+        val log = String.format(Locale.US, "gök %s, öteleme (%.1f, %.1f) gri px, %d/%d karo uyumlu, %d karo sabit (yer)",
+            if (split) "kayıyor" else "durgun", ax[0], ay[0], inl, n, kept)
+        return SkyFit(log, true, ax.copyOf(), ay.copyOf(), mxs, mys, 1.0 / sc, kept)
     }
 
     /** Her karenin gri görüntüsündeki gradyan enerjisi; en yüksek olanın indeksi. */
@@ -1117,6 +1183,12 @@ class HdrProcessor(private val context: Context) {
             dispatch(aqw, aqh)
         }
 
+        // Astro gök/yer ayrımı (v0.11): piksel başına kaydırma haritası ve karo sınıfları (ilk kullanımda ayrılır)
+        var shiftMap = 0
+        var clsBuf = 0
+        var perPixel = false
+        var segFailed = false
+
         // Wiener karoları 8 piksel adımla, -8'den başlayarak bütün görüntüyü örter
         val mx = (qw + 7) / 8 + 1
         val my = (qh + 7) / 8 + 1
@@ -1130,6 +1202,9 @@ class HdrProcessor(private val context: Context) {
             u1f("uExpScale", (refMeta.exposure / m.exposure).toFloat())
             u2i("uTiles", tiles[0][0], tiles[0][1]); u1i("uTile", TILE[0])
             u2f("uNoise", s.toFloat(), o.toFloat()); u1f("uK", WIENER_K); u1i("uRefOnly", if (refOnly) 1 else 0)
+            // Astro gök/yer ayrımı: kaydırma piksel haritasından (kullanılmıyorsa da bir tampon bağlı kalsın)
+            val pp = !refOnly && perPixel
+            bindSsbo(6, if (pp) shiftMap else aligns[0]); u1i("uPerPixel", if (pp) 1 else 0)
             for (py in 0..1) for (px in 0..1) {
                 u2i("uParity", px, py)
                 GLES31.glDispatchCompute((mx - px + 1) / 2, (my - py + 1) / 2, 1)
@@ -1141,14 +1216,50 @@ class HdrProcessor(private val context: Context) {
         // Astro: aynı haritayla bütün kareler hizalamadan önce düzeltilir
         val alHost = if (astro) IntArray(nt * 2) else null
         val alBytes = if (astro) ByteBuffer.allocateDirect(nt * 8).order(ByteOrder.nativeOrder()) else null
+        val clsHost = if (astro) IntArray(nt) else null
+        val clsBytes = if (astro) ByteBuffer.allocateDirect(nt * 4).order(ByteOrder.nativeOrder()) else null
         var skyLog = ""
+        var segFrames = 0
         fun skyModel() {
+            perPixel = false
             mapBuffer(aligns[0], nt * 8) { it.asIntBuffer().get(alHost!!) }
-            skyLog = fitSky(alHost!!, tiles[0][0], tiles[0][1], TILE[0])
-            alBytes!!.clear(); alBytes.asIntBuffer().put(alHost); alBytes.position(0)
-            GLES20.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, aligns[0])
-            GLES20.glBufferSubData(GLES31.GL_SHADER_STORAGE_BUFFER, 0, nt * 8, alBytes)
-            Log.i(TAG, "Astro kare ${merged + 1}: $skyLog")
+            val fit = fitSky(alHost!!, tiles[0][0], tiles[0][1], TILE[0], clsHost!!)
+            skyLog = fit.log
+            if (fit.ok) {
+                alBytes!!.clear(); alBytes.asIntBuffer().put(alHost); alBytes.position(0)
+                GLES20.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, aligns[0])
+                GLES20.glBufferSubData(GLES31.GL_SHADER_STORAGE_BUFFER, 0, nt * 8, alBytes)
+            }
+            // v0.11: yer karosu varsa sınır karolarında piksel başına gök/yer kaydırması
+            if (fit.ok && fit.ground > 0 && "astro_seg" in programs && !segFailed) {
+                try {
+                    if (shiftMap == 0) {
+                        shiftMap = newBuffer(qw.toLong() * qh * 8)
+                        clsBuf = newBuffer(nt.toLong() * 4)
+                    }
+                    clsBytes!!.clear(); clsBytes.asIntBuffer().put(clsHost); clsBytes.position(0)
+                    GLES20.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, clsBuf)
+                    GLES20.glBufferSubData(GLES31.GL_SHADER_STORAGE_BUFFER, 0, nt * 4, clsBytes)
+                    use("astro_seg")
+                    bindSampler(0, gRef[0]); bindSampler(1, gAlt[0])
+                    bindSsbo(2, aligns[0]); bindSsbo(5, clsBuf); bindSsbo(6, shiftMap)
+                    u2i("uSize", qw, qh); u2i("uTiles", tiles[0][0], tiles[0][1]); u1i("uTile", TILE[0])
+                    GLES20.glUniform3f(loc("uSkyX"), fit.ax[0].toFloat(), fit.ax[1].toFloat(), fit.ax[2].toFloat())
+                    GLES20.glUniform3f(loc("uSkyY"), fit.ay[0].toFloat(), fit.ay[1].toFloat(), fit.ay[2].toFloat())
+                    GLES20.glUniform3f(loc("uNorm"), fit.cx.toFloat(), fit.cy.toFloat(), fit.inv.toFloat())
+                    u2f("uNoise", s.toFloat(), o.toFloat()); u1i("uRadius", ASTRO_SEG_RADIUS); u1f("uMargin", ASTRO_SEG_MARGIN)
+                    dispatch(qw, qh)
+                    glCheck("astro gök/yer ayrımı")
+                    perPixel = true
+                    segFrames++
+                } catch (e: Exception) {
+                    // Bellek yetmezse ayrım yapılmaz, karo kaydırmalarıyla devam
+                    Log.w(TAG, "Astro gök/yer ayrımı atlandı: ${e.message}")
+                    segFailed = true
+                    clearGlErrors()
+                }
+            }
+            Log.i(TAG, "Astro kare ${merged + 1}: $skyLog" + if (perPixel) " · gök/yer ayrımı" else "")
         }
 
         // Referans
@@ -1217,6 +1328,8 @@ class HdrProcessor(private val context: Context) {
         onStreamEnd()
         deleteBuffer(refUp.buf)
         if (hotMask != 0) deleteTexture(hotMask)
+        if (shiftMap != 0) { deleteBuffer(shiftMap); deleteBuffer(clsBuf) }
+        if (astro) Log.i(TAG, "Astro: gök/yer ayrımı ${segFrames}/${merged - 1} karede")
         if (stop) job.note = "GPU belleği doldu, $merged kareyle devam edildi"
         val n = merged
         job.mergedCount = n

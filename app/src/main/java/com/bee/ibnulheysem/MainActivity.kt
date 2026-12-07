@@ -4,10 +4,14 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraMetadata
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.OrientationEventListener
@@ -35,6 +39,15 @@ class MainActivity : Activity(), CameraListener {
         private const val ID_WIDE = "2"
         private const val ID_MACRO = "3"
         private const val ASTRO_DELAY_S = 3
+        // Astro (v0.11): jiroskopla sehpa algılama. Son 1 sn'de açısal hız sapması bunun altındaysa telefon
+        // sehpada sayılır (sehpada ~0,001 rad/sn, elde 0,005–0,05). Geri sayım yalnız sabitken ilerler;
+        // ASTRO_WAIT_MAX_S sn içinde sabitlenmezse yine başlar.
+        private const val ASTRO_STILL_RATE = 0.003f
+        private const val ASTRO_WAIT_MAX_S = 10
+        // Astro önizlemesi karanlık gökte (önizleme ISO'su ≥ 3200) ekranda bu kadar aydınlatılır
+        // (yalnız görüntüleme; çekimi etkilemez)
+        private const val ASTRO_PREVIEW_GAIN = 3f
+        private const val ASTRO_DARK_ISO = 3200
 
         private val ISO_STEPS = intArrayOf(
             50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800,
@@ -205,6 +218,7 @@ class MainActivity : Activity(), CameraListener {
             }
             prefs.edit().putBoolean("night", controller.nightEnabled).putBoolean("astro", controller.astroEnabled).apply()
             updateNightUi(true)
+            syncAstro()
             controller.updatePreview()
             toast(when {
                 controller.astroEnabled -> "Astro: telefonu sehpaya koyun · ${ASTRO_DELAY_S} sn geri sayımla 1–2 dk çekim"
@@ -273,6 +287,7 @@ class MainActivity : Activity(), CameraListener {
     override fun onResume() {
         super.onResume()
         orientationListener.enable()
+        syncAstro()
         loadLatestThumb()
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
@@ -283,6 +298,7 @@ class MainActivity : Activity(), CameraListener {
 
     override fun onPause() {
         orientationListener.disable()
+        controller.steady.stop()
         countdown = 0
         txtStatus.removeCallbacks(tick)
         started = false
@@ -374,11 +390,43 @@ class MainActivity : Activity(), CameraListener {
         btnNight.isSelected = controller.nightEnabled && capable
     }
 
-    // Astro geri sayımı: deklanşöre dokunmak sehpadaki telefonu sallar
+    /** Astro seçiliyse jiroskop açık, önizleme aydınlatması güncel. */
+    private fun syncAstro() {
+        if (controller.nightEnabled && controller.astroEnabled) controller.steady.start() else controller.steady.stop()
+        setPreviewGain(if (astroDark) ASTRO_PREVIEW_GAIN else 1f)
+    }
+
+    private var previewGain = 1f
+    private var astroDark = false
+
+    /** Önizlemeyi yalnız ekranda aydınlatır (TextureView katman boyası). */
+    private fun setPreviewGain(g0: Float) {
+        val g = if (controller.nightEnabled && controller.astroEnabled) g0 else 1f
+        if (g == previewGain) return
+        previewGain = g
+        texture.setLayerPaint(if (g == 1f) null else Paint().apply {
+            colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setScale(g, g, g, 1f) })
+        })
+    }
+
+    /** Telefon sabit mi: true sehpa, false oynuyor, null bilinmiyor (jiroskop yok ya da yeni açıldı). */
+    private fun still(): Boolean? = controller.steady.shakeRate(SystemClock.elapsedRealtimeNanos())?.let { it < ASTRO_STILL_RATE }
+
+    // Astro geri sayımı: deklanşöre dokunmak sehpadaki telefonu sallar. v0.11: telefon oynuyorsa
+    // geri sayım baştan başlar (en çok ASTRO_WAIT_MAX_S sn beklenir).
     private var countdown = 0
+    private var countdownWait = 0
     private val tick = object : Runnable {
         override fun run() {
             if (countdown <= 0) return
+            countdownWait++
+            if (still() == false && countdownWait <= ASTRO_WAIT_MAX_S) {
+                countdown = ASTRO_DELAY_S + 1
+                showStatus("Astro · telefon oynuyor · sehpaya koyun, dokunmayın")
+                txtStatus.postDelayed(this, 1000)
+                return
+            }
+            if (countdownWait == ASTRO_WAIT_MAX_S + 1 && still() == false) toast("Telefon sabitlenmedi, yine de çekiliyor")
             countdown--
             if (countdown == 0) {
                 controller.takePicture()
@@ -403,8 +451,10 @@ class MainActivity : Activity(), CameraListener {
         if (busy || !started) return
         busy = true
         if (controller.nightEnabled && controller.astroEnabled && controller.astroBlockReason() == null) {
-            countdown = ASTRO_DELAY_S + 1
-            tick.run()
+            countdown = ASTRO_DELAY_S
+            countdownWait = 0
+            showStatus("Astro · $ASTRO_DELAY_S · dokunmayın")
+            txtStatus.postDelayed(tick, 1000)
             return
         }
         shutter.isEnabled = false
@@ -447,6 +497,16 @@ class MainActivity : Activity(), CameraListener {
         if (iso != null) parts.add("ISO $iso")
         if (exposureNs != null) parts.add(formatShutter(exposureNs.toDouble() / 1e9))
         if (focusDiopters != null && controller.info?.afAvailable == true) parts.add(formatFocus(focusDiopters))
+        if (controller.astroPreview()) {
+            // Sehpa göstergesi ve karanlık gökte önizleme aydınlatması
+            when (still()) {
+                true -> parts.add("sehpa ✓")
+                false -> parts.add("elde")
+                null -> {}
+            }
+            astroDark = (iso ?: 0) >= ASTRO_DARK_ISO
+            setPreviewGain(if (astroDark) ASTRO_PREVIEW_GAIN else 1f)
+        } else setPreviewGain(1f)
         txtInfo.text = parts.joinToString("  ·  ")
     }
 

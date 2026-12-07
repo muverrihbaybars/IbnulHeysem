@@ -84,6 +84,22 @@ class CameraInfo(val id: String, val chars: CameraCharacteristics) {
         if (diag <= 0f) null else f * 43.27f / diag
     }
 
+    /** Odak uzaklığı, piksel arrayi pikseli cinsinden (sarsıntı ölçümü için; bilinmiyorsa ~24 mm eşdeğeri). */
+    val focalPx: Float = run {
+        val f = focalLength
+        val p = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val pa = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+        if (f != null && p != null && pa != null && p.width > 0f) f / p.width * pa.width else 2600f
+    }
+
+    /** Kameranın zaman damgası jiroskopla aynı saatte mi (REALTIME). */
+    val realtimeTimestamps: Boolean = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+        CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+
+    /** Önizlemede en uzun pozlamaya izin veren hedef kare hızı aralığı (astro önizlemesi için). */
+    val slowestFps: Range<Int>? = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        ?.filter { it.lower > 0 }?.minWithOrNull(compareBy<Range<Int>>({ it.lower }, { -it.upper }))
+
     /** Lens türü: işleme ayarları ([LensProfile]) buna göre seçilir. */
     val kind: LensKind = when {
         isFront -> LensKind.FRONT

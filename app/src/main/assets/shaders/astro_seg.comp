@@ -1,0 +1,68 @@
+// Astro (v0.11): gök/yer ayrımı, piksel düzeyinde kaydırma haritası.
+// Gök modeli (fitSky) karoları ikiye ayırır: gök (modelin kaydırması) ve yer (sabit). Ufuk çizgisini
+// kesen karoda tek kaydırma yetmez: yer kısmı ya da yıldızlar referansla uyuşmaz, Wiener o karoda
+// referansa yaklaşır (gürültü azalmaz). Burada her piksel kendi kaydırmasını alır:
+//  - iç gök karolarında: modelin o pikseldeki kaydırması (dönme de karo içinde izlenir),
+//  - iç yer karolarında: karonun kendi kaydırması,
+//  - sınır karolarında (3x3 komşulukta iki sınıf da var): iki varsayımdan, referansla küçük pencerede
+//    (2r+1)² gri farkı belirgin biçimde az olan; fark gürültü düzeyindeyse (karanlık, dokusuz) karonun sınıfı.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform highp sampler2D refImg;
+layout(binding = 1) uniform highp sampler2D altImg;
+layout(std430, binding = 2) readonly buffer Align { ivec2 align[]; };
+layout(std430, binding = 5) readonly buffer Cls { int cls[]; };     // karo başına: 1 = yer, 0 = gök
+layout(std430, binding = 6) writeonly buffer Map { ivec2 shiftMap[]; };
+uniform ivec2 uSize;     // gri (dörtlü) boyut
+uniform ivec2 uTiles;
+uniform int uTile;
+uniform vec3 uSkyX;      // gök kaydırması: a0 + a1·u + a2·v, u = (x - cx)·inv, v = (y - cy)·inv
+uniform vec3 uSkyY;
+uniform vec3 uNorm;      // cx, cy, inv
+uniform vec2 uNoise;     // varyans = S·x + O (normalleştirilmiş, tek piksel)
+uniform int uRadius;     // karşılaştırma penceresi yarıçapı (dörtlü)
+uniform float uMargin;   // karar eşiği (gürültü birimi)
+
+ivec2 skyAt(ivec2 p) {
+    vec2 uv = (vec2(p) - uNorm.xy) * uNorm.z;
+    return ivec2(round(vec2(uSkyX.x + uSkyX.y * uv.x + uSkyX.z * uv.y, uSkyY.x + uSkyY.y * uv.x + uSkyY.z * uv.y)));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    ivec2 t = min(p / uTile, uTiles - 1);
+    int ti = t.y * uTiles.x + t.x;
+    int c = cls[ti];
+    bool mixed = false;
+    ivec2 gnd = c == 1 ? align[ti] : ivec2(0);
+    bool haveG = c == 1;
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        ivec2 n = t + ivec2(i, j);
+        if (n.x < 0 || n.y < 0 || n.x >= uTiles.x || n.y >= uTiles.y) continue;
+        int k = n.y * uTiles.x + n.x;
+        if (cls[k] != c) mixed = true;
+        if (!haveG && cls[k] == 1) { gnd = align[k]; haveG = true; }
+    }
+    ivec2 sky = skyAt(p);
+    ivec2 own = c == 1 ? gnd : sky;
+    ivec2 res = own;
+    if (mixed) {
+        ivec2 maxP = uSize - 1;
+        float cS = 0.0, cG = 0.0, m = 0.0;
+        for (int dy = -uRadius; dy <= uRadius; dy++) for (int dx = -uRadius; dx <= uRadius; dx++) {
+            ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), maxP);
+            float r = texelFetch(refImg, q, 0).r;
+            cS += abs(r - texelFetch(altImg, clamp(q + sky, ivec2(0), maxP), 0).r);
+            cG += abs(r - texelFetch(altImg, clamp(q + gnd, ivec2(0), maxP), 0).r);
+            m += r;
+        }
+        float nn = float((2 * uRadius + 1) * (2 * uRadius + 1));
+        m /= nn;
+        // İki karenin gri farkının sapması: gri = 4 pikselin ortalaması
+        float sd = sqrt(max(0.5 * (uNoise.x * max(m, 0.0) + uNoise.y), 1.0e-14));
+        float z = (cG - cS) / (sd * sqrt(nn));
+        if (z > uMargin) res = sky;
+        else if (z < -uMargin) res = gnd;
+    }
+    shiftMap[p.y * uSize.x + p.x] = res;
+}

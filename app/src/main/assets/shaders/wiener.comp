@@ -8,6 +8,7 @@ layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };       // altern
 layout(std430, binding = 1) readonly buffer RawRef { uint rawRef[]; }; // referans kare
 layout(std430, binding = 2) readonly buffer Align { ivec2 align[]; };
 layout(std430, binding = 3) buffer Acc { vec4 acc[]; };
+layout(std430, binding = 6) readonly buffer Map { ivec2 shiftMap[]; };  // astro: piksel başına kaydırma
 uniform ivec2 uSize;        // gri (çeyrek) boyut
 uniform int uStride;        // alternatif karenin satır adımı (16 bit birimi)
 uniform int uStrideRef;
@@ -22,6 +23,7 @@ uniform ivec2 uParity;      // bu geçişin karo paritesi
 uniform vec2 uNoise;        // varyans = S*x + O (normalleştirilmiş sinyal)
 uniform float uK;           // Wiener gücü (büyük: daha çok gürültü azaltma, daha çok hayalet riski)
 uniform int uRefOnly;       // 1: yalnız referansı pencereleyip ekle
+uniform int uPerPixel;      // 1: kaydırma karodan değil piksel haritasından (astro gök/yer ayrımı)
 
 shared vec4 zRe[256];
 shared vec4 zIm[256];
@@ -62,7 +64,8 @@ void main() {
     vec4 a = r;
     if (uRefOnly == 0) {
         ivec2 at = clamp((origin + 8) / uTile, ivec2(0), uTiles - 1);
-        ivec2 q = clamp(pc + align[at.y * uTiles.x + at.x], ivec2(0), maxP);
+        ivec2 d = uPerPixel == 1 ? shiftMap[pc.y * uSize.x + pc.x] : align[at.y * uTiles.x + at.x];
+        ivec2 q = clamp(pc + d, ivec2(0), maxP);
         a = (rawAt(q.x * 2, q.y * 2) - uBlack) * (uInvRange * uExpScale);
     }
 
