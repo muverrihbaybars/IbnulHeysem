@@ -1,0 +1,119 @@
+// Yanal renk sapması (kromatik aberasyon) tahmini, v0.9. Bir yineleme; CPU birkaç kez çağırır.
+// Lens kırmızı ve maviyi yeşilden biraz farklı büyütür: kenarlarda, görüntü merkezinden uzaklaştıkça
+// büyüyen renkli saçak. Her karoda kanalın (R ya da B) yeşile göre radyal kayması ölçülür:
+//   C(q) ≈ α · G(q + d·u) + β      (u: optik merkezden karoya birim vektör)
+// α, β iki renk arasındaki her kenarı da kapsar (yalnız gri kenar gerekmez). Doğrusallaştırılmış en
+// küçük kareler (Lucas-Kanade, tek boyut): G(q + (d+ε)u) ≈ g + ε·g', bilinmeyenler α, β, γ = α·ε.
+// Veri: normalleştirilmiş Bayer dörtlüleri (gölgeleme/beyaz dengeden önce; α kanal kazancını yutar).
+// Birimler: q dörtlü (renk düzlemi) koordinatı; d dörtlü biriminde.
+// Bir çalışma grubu = bir karo; 64 iş parçacığı karoyu paylaşır, toplamları 0. iş parçacığı çözer.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 3) readonly buffer Acc { vec4 acc[]; };
+layout(std430, binding = 6) buffer State { vec4 st[]; };   // karo başına (dR, dB, σR, σB); σ < 0: geçersiz
+uniform ivec2 uSize;    // dörtlü boyutu
+uniform ivec4 uPos;     // renk → dörtlü içindeki konum (0 R, 1 G_çift, 2 G_tek, 3 B)
+uniform vec3 uSrcMap;   // görüntü pikseli j → tam sensör: xy + (j + 0.5) / z - 0.5
+uniform vec2 uCenter;   // optik merkez (tam sensör)
+uniform int uTile;      // karo kenarı (dörtlü, 8'in katı)
+uniform int uStep;      // karolar arası (dörtlü)
+uniform int uMargin;    // kenardan pay (dörtlü)
+uniform ivec2 uTiles;
+uniform float uSat;     // bu değerin üstündeki (kırpılmış) pikseller sayılmaz
+
+shared float sm[20 * 64];
+
+float P(ivec2 q, int pos) {
+    q = clamp(q, ivec2(0), uSize - 1);
+    return acc[q.y * uSize.x + q.x][pos];
+}
+float Gq(ivec2 q) { return 0.5 * (P(q, uPos.y) + P(q, uPos.z)); }
+// Yeşil düzlemde bilineer örnek (yeşil ortalamasının pikseli: dörtlünün (0,5, 0,5) noktası)
+float Gs(vec2 p) {
+    vec2 f = floor(p);
+    vec2 t = p - f;
+    ivec2 i = ivec2(f);
+    return mix(mix(Gq(i), Gq(i + ivec2(1, 0)), t.x), mix(Gq(i + ivec2(0, 1)), Gq(i + ivec2(1, 1)), t.x), t.y);
+}
+vec2 offOf(int pos) { return vec2(float(pos & 1), float(pos >> 1)); }
+
+void main() {
+    ivec2 tid = ivec2(gl_WorkGroupID.xy);
+    int ti = tid.y * uTiles.x + tid.x;
+    ivec2 org = uMargin + tid * uStep;
+    int li = int(gl_LocalInvocationIndex);
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+
+    // Karo merkezinin radyal yönü (görüntü pikseli ekseni tam sensörle aynı yönde)
+    vec2 cpix = vec2(org) * 2.0 + float(uTile);
+    vec2 rs = uSrcMap.xy + (cpix + 0.5) / uSrcMap.z - 0.5 - uCenter;
+    float rl = length(rs);
+    vec2 u = rl > 1.0 ? rs / rl : vec2(1.0, 0.0);
+
+    vec4 s0 = st[ti];
+    float d[2];
+    d[0] = s0.x; d[1] = s0.y;
+    // Sayısal kararlılık için karo ortasındaki değerler çıkarılır
+    ivec2 mid = org + uTile / 2;
+    float g0 = Gq(mid);
+    float acc20[20];
+    for (int k = 0; k < 20; k++) acc20[k] = 0.0;
+    int per = uTile / 8;
+    for (int ch = 0; ch < 2; ch++) {
+        int pos = ch == 0 ? uPos.x : uPos.w;
+        float c0 = P(mid, pos);
+        // Kanalın pikseli dörtlünün offOf(pos) noktasında; yeşil düzleminde karşılığı q + (off - 0,5) / 2
+        vec2 go = (offOf(pos) - 0.5) * 0.5 + d[ch] * u;
+        for (int yy = 0; yy < per; yy++) {
+            for (int xx = 0; xx < per; xx++) {
+                ivec2 q = org + ivec2(l.x + xx * 8, l.y + yy * 8);
+                float c = P(q, pos);
+                vec2 gp = vec2(q) + go;
+                float g = Gs(gp);
+                if (max(c, g) > uSat) continue;
+                float gr = 0.5 * (Gs(gp + u) - Gs(gp - u));
+                c -= c0; g -= g0;
+                int b = ch * 10;
+                acc20[b] += 1.0;
+                acc20[b + 1] += g; acc20[b + 2] += gr; acc20[b + 3] += c;
+                acc20[b + 4] += g * g; acc20[b + 5] += g * gr; acc20[b + 6] += gr * gr;
+                acc20[b + 7] += c * g; acc20[b + 8] += c * gr; acc20[b + 9] += c * c;
+            }
+        }
+    }
+    for (int k = 0; k < 20; k++) sm[k * 64 + li] = acc20[k];
+    barrier();
+    if (li == 0) {
+        float S[20];
+        for (int k = 0; k < 20; k++) {
+            float a = 0.0;
+            for (int j = 0; j < 64; j++) a += sm[k * 64 + j];
+            S[k] = a;
+        }
+        vec4 o = vec4(d[0], d[1], -1.0, -1.0);
+        for (int ch = 0; ch < 2; ch++) {
+            int b = ch * 10;
+            float n = S[b];
+            if (n < 0.5 * float(uTile * uTile)) continue;
+            float mg = S[b + 1] / n, mr = S[b + 2] / n, mc = S[b + 3] / n;
+            float cgg = S[b + 4] / n - mg * mg;
+            float cgr = S[b + 5] / n - mg * mr;
+            float crr = S[b + 6] / n - mr * mr;
+            float ccg = S[b + 7] / n - mc * mg;
+            float ccr = S[b + 8] / n - mc * mr;
+            float ccc = S[b + 9] / n - mc * mc;
+            float det = cgg * crr - cgr * cgr;
+            if (det <= 1.0e-14 || cgg <= 0.0) continue;
+            float al = (ccg * crr - ccr * cgr) / det;
+            float ga = (cgg * ccr - cgr * ccg) / det;
+            // Kanal bu karoda yeşille birlikte değişmiyorsa (renk kenarında düz kanal) ölçüm anlamsız
+            if (abs(al) < 0.1) continue;
+            float res = max(ccc - al * ccg - ga * ccr, 0.0) * n / max(n - 3.0, 1.0);
+            float varG = res / n * cgg / det;      // γ'nın varyansı
+            float sig = sqrt(varG) / abs(al);      // ε'nin standart sapması (dörtlü)
+            float eps = clamp(ga / al, -0.5, 0.5);
+            float dn = clamp(d[ch] + eps, -3.0, 3.0);
+            if (ch == 0) { o.x = dn; o.z = sig; } else { o.y = dn; o.w = sig; }
+        }
+        st[ti] = o;
+    }
+}

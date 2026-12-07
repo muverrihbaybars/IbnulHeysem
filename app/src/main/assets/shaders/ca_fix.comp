@@ -1,0 +1,100 @@
+// Yanal renk sapması düzeltmesi, 2. geçiş (v0.9): C'(p) = G(p) + D(p - δ·u)
+// D (ca_diff) yumuşak olduğu için kaydırması ayrıntı kaybettirmez; ayrıntıyı yerindeki yeşil taşır.
+// D, Catmull-Rom ile örneklenir (aşmayı önlemek için en yakın 4 örneğin aralığına kırpılır).
+// Model (tam sensör pikseli): δ(x) = a1·x + a3·x³, x = r / rmax. Yeşil değişmez.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) readonly buffer Src { vec4 src[]; };
+layout(std430, binding = 4) readonly buffer Dif { vec2 dif[]; };
+layout(std430, binding = 5) writeonly buffer Dst { vec4 dst[]; };
+uniform ivec2 uSize;    // dörtlü boyutu
+uniform ivec4 uPos;     // renk → dörtlü içindeki konum
+uniform vec3 uSrcMap;   // görüntü pikseli j → tam sensör: xy + (j + 0.5) / z - 0.5
+uniform vec2 uCenter;   // optik merkez (tam sensör)
+uniform float uRInv;    // 1 / rmax (tam sensör)
+uniform vec2 uCoefR;    // (a1, a3), tam sensör pikseli
+uniform vec2 uCoefB;
+
+// Ortak yardımcılar (ca_fix.comp'ta da aynısı)
+float pix(ivec2 j) {
+    j = clamp(j, ivec2(0), uSize * 2 - 1);
+    return src[(j.y >> 1) * uSize.x + (j.x >> 1)][(j.x & 1) + 2 * (j.y & 1)];
+}
+bool isG(ivec2 j) { int p = (j.x & 1) + 2 * (j.y & 1); return p == uPos.y || p == uPos.z; }
+// Tam çözünürlüklü yeşil: yeşil pikselde kendisi, kırmızı/mavide yöne duyarlı ortalama (kenar boyunca;
+// kırmızı/mavinin kendisi kaymış olduğu için kullanılmaz)
+float gFull(ivec2 j) {
+    if (isG(j)) return pix(j);
+    float l = pix(j - ivec2(1, 0)), r = pix(j + ivec2(1, 0)), u = pix(j - ivec2(0, 1)), d = pix(j + ivec2(0, 1));
+    float dh = abs(l - r);
+    float dv = abs(u - d);
+    float wh = 1.0 / (dh + 1.0e-4), wv = 1.0 / (dv + 1.0e-4);
+    return (wh * 0.5 * (l + r) + wv * 0.5 * (u + d)) / (wh + wv);
+}
+vec4 crw(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+float gAt(vec2 p) {   // Catmull-Rom, piksel koordinatı; aşma en yakın 4 değerle sınırlı
+    vec2 f = floor(p);
+    vec2 t = p - f;
+    ivec2 i = ivec2(f);
+    vec4 wx = crw(t.x), wy = crw(t.y);
+    float v = 0.0;
+    for (int y = 0; y < 4; y++) {
+        float row = 0.0;
+        for (int x = 0; x < 4; x++) row += wx[x] * gFull(i + ivec2(x - 1, y - 1));
+        v += wy[y] * row;
+    }
+    float a = gFull(i), b = gFull(i + ivec2(1, 0)), c = gFull(i + ivec2(0, 1)), d = gFull(i + ivec2(1, 1));
+    return clamp(v, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+// Pikselin kanal kayması (piksel birimi, görüntü ekseninde): C(p) ≈ G(p + s)
+vec2 shiftAt(vec2 j, vec2 coef) {
+    vec2 r = uSrcMap.xy + (j + 0.5) / uSrcMap.z - 0.5 - uCenter;
+    float rl = length(r);
+    if (rl < 1.0) return vec2(0.0);
+    float x = rl * uRInv;
+    return (coef.x * x + coef.y * x * x * x) * uSrcMap.z * (r / rl);
+}
+vec2 offOf(int pos) { return vec2(float(pos & 1), float(pos >> 1)); }
+
+float D(ivec2 q, int k) {
+    q = clamp(q, ivec2(0), uSize - 1);
+    return dif[q.y * uSize.x + q.x][k];
+}
+
+vec4 cr(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+
+// D düzleminde (dörtlü koordinatı) örnek
+float sampleD(vec2 p, int k) {
+    vec2 f = floor(p);
+    vec2 t = p - f;
+    ivec2 i = ivec2(f);
+    vec4 wx = cr(t.x), wy = cr(t.y);
+    float v = 0.0;
+    for (int y = 0; y < 4; y++) {
+        float row = 0.0;
+        for (int x = 0; x < 4; x++) row += wx[x] * D(i + ivec2(x - 1, y - 1), k);
+        v += wy[y] * row;
+    }
+    float a = D(i, k), b = D(i + ivec2(1, 0), k), c = D(i + ivec2(0, 1), k), d = D(i + ivec2(1, 1), k);
+    return clamp(v, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+
+float fixCh(ivec2 q, int pos, int k, vec2 coef) {
+    vec2 j = vec2(q) * 2.0 + offOf(pos);
+    vec2 s = shiftAt(j, coef);
+    return gFull(ivec2(j)) + sampleD(vec2(q) - 0.5 * s, k);
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= uSize.x || q.y >= uSize.y) return;
+    vec4 v = src[q.y * uSize.x + q.x];
+    v[uPos.x] = fixCh(q, uPos.x, 0, uCoefR);
+    v[uPos.w] = fixCh(q, uPos.w, 1, uCoefB);
+    dst[q.y * uSize.x + q.x] = v;
+}

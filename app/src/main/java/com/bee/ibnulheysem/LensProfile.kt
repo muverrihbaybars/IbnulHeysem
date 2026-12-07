@@ -14,6 +14,8 @@ enum class LensKind(val label: String) { MAIN("Ana"), WIDE("Geniş"), FRONT("Ön
  *   pozlamalı RAW kareler çekilip gece hattıyla (Wiener) birleştirilir. Yakın çekimde titreme
  *   büyüdüğü için kare başına en çok 1/30 sn. Gürültü azaldığından keskinleştirme daha güçlü.
  * Uzaysal gürültü azaltma (v0.6): geniş açıda biraz daha güçlü (küçük piksel).
+ * Renk sapması (v0.9): bütün lenslerde açık; kayma her çekimde görüntüden ölçülür, en çok geniş açının
+ *   köşelerinde beklenir. Ölçülecek kenar yoksa ya da kayma çok küçükse düzeltme yapılmaz.
  * Astro (v0.8, sehpa): kare başına en uzun pozlama yıldız izine göre. Ana kamerada (~6 mm, f/1.65,
  *   2,24 µm piksel) NPF kuralı ~20 sn verir; gökyüzü 16 sn'de görüntü ortasında ~3–4 px kayar, kareler
  *   arasında hizalanır. Geniş açıda (daha geniş görüş) iz daha az. Makroda astro yok.
@@ -29,6 +31,8 @@ data class LensProfile(
     val denoise: Float,
     /** Lens bozulma düzeltmesi (kamera katsayı verirse). */
     val correctDistortion: Boolean,
+    /** Yanal renk sapması düzeltmesi (v0.9; görüntüden ölçülür, çok kareli yollarda). */
+    val correctCa: Boolean = true,
     // Gece / art arda çekim
     val nightMaxFrameNs: Long,
     /** OIS yoksa kare başına en uzun pozlama (null: nightMaxFrameNs). */

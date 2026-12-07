@@ -490,6 +490,10 @@ class CameraController(private val context: Context, private val listener: Camer
             if (ci.hqDistortionCorrection) {
                 b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
             }
+            // Tek kare (ISP) çekimde renk sapmasını telefonun kendisi düzeltsin
+            if (ci.hqAberration) {
+                b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+            }
             b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
         }
     }
@@ -985,6 +989,7 @@ class CameraController(private val context: Context, private val listener: Camer
                     (if ((job as? HdrJob)?.darkUsed == true) " · parlak bölge kurtarıldı" else "") +
                     (if (job.superRes) " · süper çözünürlük" else "") +
                     (if (job.distortionFixed && job.info.kind != LensKind.MAIN) " · bozulma düzeltildi" else "") +
+                    (job.caFixed?.let { " · renk sapması düzeltildi" + if (it != "ölçüldü") " ($it)" else "" } ?: "") +
                     (job.note?.let { " · $it" } ?: "")
                 main.post {
                     listener.onPhotoSaved(uri, err)

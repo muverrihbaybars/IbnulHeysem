@@ -35,12 +35,10 @@ class Distortion(
         private const val TAG = "IbnulHeysem"
 
         /**
-         * Bu kare için düzeltme parametreleri; kamera katsayı vermiyorsa, katsayılar sıfırsa ya da
-         * görüntünün [minScale]'den fazla kırpılması gerekiyorsa null.
+         * Optik merkez ve normalleştirme yarıçapları (RAW piksel): (cx, cy, nx, ny). Kamera kalibrasyon
+         * vermiyorsa merkez görüntünün ortasıdır. Renk sapması düzeltmesi (v0.9) de bu merkezi kullanır.
          */
-        fun forFrame(info: CameraInfo, r: TotalCaptureResult?, w: Int, h: Int, minScale: Float): Distortion? {
-            val k = r?.get(CaptureResult.LENS_DISTORTION)?.takeIf { it.size >= 5 } ?: info.distortion ?: return null
-            if (k.all { abs(it) < 1e-6f }) return null
+        fun geometry(info: CameraInfo, r: TotalCaptureResult?, w: Int, h: Int): FloatArray {
             val intr = r?.get(CaptureResult.LENS_INTRINSIC_CALIBRATION)?.takeIf { it.size >= 5 } ?: info.intrinsics
             val pc = info.preCorrectionArray
             // Ön düzeltme etkin alanı → RAW görüntü koordinatları
@@ -63,6 +61,17 @@ class Distortion(
             val cy = cyp * sy + oy
             val nx = max(cxp, pcw - cxp) * sx
             val ny = max(cyp, pch - cyp) * sy
+            return floatArrayOf(cx, cy, nx, ny)
+        }
+
+        /**
+         * Bu kare için düzeltme parametreleri; kamera katsayı vermiyorsa, katsayılar sıfırsa ya da
+         * görüntünün [minScale]'den fazla kırpılması gerekiyorsa null.
+         */
+        fun forFrame(info: CameraInfo, r: TotalCaptureResult?, w: Int, h: Int, minScale: Float): Distortion? {
+            val k = r?.get(CaptureResult.LENS_DISTORTION)?.takeIf { it.size >= 5 } ?: info.distortion ?: return null
+            if (k.all { abs(it) < 1e-6f }) return null
+            val (cx, cy, nx, ny) = geometry(info, r, w, h)
             val probe = Distortion(k.copyOf(5), cx, cy, nx, ny, 1f)
 
             // Kenarların hepsi girdinin içine düşen en büyük ölçek (kara köşe kalmasın)

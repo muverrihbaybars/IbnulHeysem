@@ -46,6 +46,8 @@ abstract class Shot(
     @Volatile var note: String? = null
     /** Bitirmede lens bozulması düzeltildi. */
     @Volatile var distortionFixed = false
+    /** Bitirmede yanal renk sapması düzeltildi: "ölçüldü" ya da "önceki çekimden" (null: düzeltilmedi). */
+    @Volatile var caFixed: String? = null
     /** 2x çekim süper çözünürlükle birleştirildi (değilse kırpılıp büyütüldü). */
     @Volatile var superRes = false
     abstract val label: String
@@ -275,16 +277,39 @@ class HdrProcessor(private val context: Context) {
         const val ASTRO_KEEP = 1.5f        // modele bu kadar yakın karo modelin kaydırmasını alır
         const val ASTRO_STATIC = 1         // kaydırması bu kadar küçük karo (gök kayarken) sabit yer sayılır
 
+        // Yanal renk sapması düzeltmesi (v0.9). Lens kırmızıyı ve maviyi yeşilden biraz farklı büyütür;
+        // kayma optik merkezden uzaklaştıkça büyür: δ(x) = a1·x + a3·x³ (x = r / köşe uzaklığı). Camera2 bu
+        // katsayıları vermediği için her çekimde görüntüden ölçülür: karolarda kanalın yeşile göre radyal
+        // kayması (ca_est), CPU'da modele oturtma (fitCa), kırmızı ve mavinin yeşille hizalanmış renk farkını
+        // kaydırarak düzeltme (ca_diff, ca_fix). Sentetik sınama (köşede +1,5 / -2,0 px; lens bulanıklığı
+        // σ 0,5 px): kayma tahmini ~0,1 px içinde (ISO 800 tek karede de); demozaik sonrası kenarlardaki
+        // renk saçağı %64 az (gri kenarda %82); sapma yokken ya da dokusuz sahnede düzeltme yapılmıyor.
+        const val CA_TILE = 32             // ölçüm karosu (dörtlü; 64 sensör pikseli)
+        const val CA_STEP = 40             // karolar arası (dörtlü)
+        const val CA_MARGIN = 4
+        const val CA_ITERS = 4             // Lucas-Kanade yinelemesi
+        const val CA_SIG_MAX = 0.12f       // karo ölçümünün en büyük belirsizliği (sensör pikseli)
+        const val CA_SIG_FLOOR = 0.04f     // ağırlıkta belirsizliğe eklenen taban
+        const val CA_MIN_TILES = 24        // modele uyan en az karo
+        const val CA_MAX = 4f              // köşede bundan büyük kayma şüpheli (sensör pikseli)
+        const val CA_MIN = 0.15f           // her yerde bundan küçük kayma düzeltilmez
+        const val CA_CUBIC_X = 0.55f       // kübik terim için uyumlu karoların erişmesi gereken uzaklık (x)
+
+        /** Kamera başına son güvenilir tam kare ölçümü (R a1, a3, B a1, a3); ölçülemeyen çekimde kullanılır. */
+        private val caCache = HashMap<String, FloatArray>()
+
         private val NIGHT_SHADERS = setOf("clear", "wiener", "sharp")
         private val ASTRO_SHADERS = setOf("astro_mask", "astro_fix")
         private val DENOISE_SHADERS = setOf("dn_prep", "dn_luma", "dn_chroma")
         private val SR_SHADERS = setOf("align_sub", "sr_hot", "sr_merge", "sr_norm")
+        private val CA_SHADERS = setOf("ca_est", "ca_diff", "ca_fix")
         /** Derlenemezse yalnız ilgili özellik kapanır (çekim yine çalışır). */
-        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS + ASTRO_SHADERS +
+        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS + ASTRO_SHADERS + CA_SHADERS +
             setOf("hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
             "dng", "hotpix", "prep", "demosaic", "output", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up",
-            "dn_prep", "dn_luma", "dn_chroma", "align_sub", "sr_hot", "sr_merge", "sr_norm", "astro_mask", "astro_fix")
+            "dn_prep", "dn_luma", "dn_chroma", "align_sub", "sr_hot", "sr_merge", "sr_norm", "astro_mask", "astro_fix",
+            "ca_est", "ca_diff", "ca_fix")
 
         /**
          * 2x yakınlaştırmada kullanılan orta bölge (tam RAW koordinatı): x, y, genişlik, yükseklik.
@@ -1263,6 +1288,14 @@ class HdrProcessor(private val context: Context) {
         deleteBuffer(wsum)
         val tDnEnd = SystemClock.elapsedRealtime()
 
+        // Yanal renk sapması (v0.9): ölçüm gölgeleme ve beyaz dengeden önce (kanal kazancını model yutar;
+        // kırpılmış pikseller ham değerden ayıklanır), düzeltme sonra (gri kenarda renk farkı sıfır olsun)
+        val srcMap = floatArrayOf(srcOx.toFloat(), srcOy.toFloat(), srcZ.toFloat())
+        val caModel = if (info.profile.correctCa) {
+            chromaModel(info, refRes, clean, fqw, fqh, cfa, srcMap, refUp.fullW, refUp.fullH, 0.95f * clipLevel, zoomed)
+        } else null
+        val tCaEnd = SystemClock.elapsedRealtime()
+
         use("prep")
         bindSampler(0, shading.first); bindSsbo(3, clean)
         u2i("uSize", fqw, fqh); u4i("uCfa", cfa); u4f("uWb", wb); u2f("uMapSize", shading.second.toFloat(), shading.third.toFloat())
@@ -1272,6 +1305,12 @@ class HdrProcessor(private val context: Context) {
             srcOx.toFloat() / refUp.fullW, srcOy.toFloat() / refUp.fullH,
             FW.toFloat() / srcZ / refUp.fullW, FH.toFloat() / srcZ / refUp.fullH))
         dispatch(fqw, fqh)
+        if (caModel != null) {
+            val fixedBuf = applyCa(clean, fqw, fqh, cfa, srcMap, caModel)
+            if (fixedBuf != null) { clean = fixedBuf; job.caFixed = caModel.source }
+            else if (job.note == null) job.note = "renk sapması düzeltmesi atlandı"
+        }
+        val tCaFix = SystemClock.elapsedRealtime()
 
         // Demozaik, renk, ton
         val ccm = refRes.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { t ->
@@ -1333,7 +1372,9 @@ class HdrProcessor(private val context: Context) {
         val bmp = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
         mapBuffer(out, ow * oh * 4) { bmp.copyPixelsFromBuffer(it) }
         val tEnd = SystemClock.elapsedRealtime()
-        Log.i(TAG, "${job.label} $n kare: birleştirme ${tMerge - tUp} ms, gürültü azaltma ${tDnEnd - tDn} ms, ton eşleme ${tLtmEnd - tLtm} ms, bitirme ${tEnd - tMerge} ms")
+        Log.i(TAG, "${job.label} $n kare: birleştirme ${tMerge - tUp} ms, gürültü azaltma ${tDnEnd - tDn} ms, " +
+            "renk sapması ölçümü ${tCaEnd - tDnEnd} ms, düzeltmesi ${tCaFix - tCaEnd} ms (gölgeleme dahil), " +
+            "ton eşleme ${tLtmEnd - tLtm} ms, bitirme ${tEnd - tMerge} ms")
         return HdrOutput(bmp, dng, W, H, n)
     }
 
@@ -1406,6 +1447,176 @@ class HdrProcessor(private val context: Context) {
             x[c] = det(t) / d
         }
         return true
+    }
+
+    /** Renk sapması modeli: kanal başına (a1, a3) sensör pikseli; merkez tam sensörde. */
+    private class CaModel(val r: FloatArray, val b: FloatArray, val cx: Float, val cy: Float, val rmax: Float, val source: String)
+
+    /** Bir kanalın oturtma sonucu: a (a1, a3) ya da null; [negligible]: ölçüldü ama düzeltmeye değmez. */
+    private class CaFit(val a: FloatArray?, val negligible: Boolean, val cubic: Boolean, val inliers: Int, val why: String)
+
+    /**
+     * Yanal renk sapmasını görüntüden ölçer ([clean]: normalleştirilmiş, gölgeleme/beyaz dengeden önceki
+     * Bayer dörtlüleri). Ölçülemeyen kanal için aynı kameranın önceki tam kare ölçümü kullanılır; 2x'te
+     * yalnız orta bölge göründüğü için önceki ölçüm varsa doğrudan o. Düzeltilecek bir şey yoksa null.
+     */
+    private fun chromaModel(info: CameraInfo, refRes: TotalCaptureResult, clean: Int, qw: Int, qh: Int, cfa: IntArray,
+                            srcMap: FloatArray, fullW: Int, fullH: Int, sat: Float, zoomed: Boolean): CaModel? {
+        if (CA_SHADERS.any { it !in programs }) return null
+        val geo = Distortion.geometry(info, refRes, fullW, fullH)
+        val cx = geo[0]; val cy = geo[1]
+        var rmax = 1f
+        for (x in floatArrayOf(0f, fullW - 1f)) for (y in floatArrayOf(0f, fullH - 1f)) {
+            rmax = maxOf(rmax, kotlin.math.hypot(x - cx, y - cy))
+        }
+        val cached = caCache[info.id]
+        if (zoomed && cached != null) {
+            if (cached.all { it == 0f }) return null
+            return CaModel(cached.copyOfRange(0, 2), cached.copyOfRange(2, 4), cx, cy, rmax, "önceki çekimden")
+        }
+        val tx = (qw - 2 * CA_MARGIN - CA_TILE) / CA_STEP + 1
+        val ty = (qh - 2 * CA_MARGIN - CA_TILE) / CA_STEP + 1
+        if (tx < 2 || ty < 2) return null
+        val nt = tx * ty
+        val pos = IntArray(4).also { p -> for (k in 0..3) p[cfa[k]] = k }
+        val zero = ByteBuffer.allocateDirect(nt * 16).order(ByteOrder.nativeOrder())
+        val st = try { clearGlErrors(); newBuffer(nt * 16L, zero) } catch (e: GpuOomException) {
+            Log.w(TAG, "Renk sapması ölçümü atlandı", e); clearGlErrors(); return null
+        }
+        use("ca_est")
+        bindSsbo(3, clean); bindSsbo(6, st)
+        u2i("uSize", qw, qh); u4i("uPos", pos)
+        GLES20.glUniform3f(loc("uSrcMap"), srcMap[0], srcMap[1], srcMap[2])
+        u2f("uCenter", cx, cy); u1i("uTile", CA_TILE); u1i("uStep", CA_STEP); u1i("uMargin", CA_MARGIN)
+        u2i("uTiles", tx, ty); u1f("uSat", sat)
+        repeat(CA_ITERS) {
+            GLES31.glDispatchCompute(tx, ty, 1)
+            GLES31.glMemoryBarrier(GLES31.GL_ALL_BARRIER_BITS)
+        }
+        val raw = FloatArray(nt * 4)
+        mapBuffer(st, nt * 16) { it.asFloatBuffer().get(raw) }
+        deleteBuffer(st)
+        glCheck("renk sapması ölçümü")
+        // Karo merkezinin uzaklığı (x) ve ölçümler (dörtlü → sensör pikseli)
+        val k = 2f / srcMap[2]
+        val xs = FloatArray(nt); val dR = FloatArray(nt); val dB = FloatArray(nt); val sR = FloatArray(nt); val sB = FloatArray(nt)
+        for (t in 0 until nt) {
+            val ox = CA_MARGIN + (t % tx) * CA_STEP; val oy = CA_MARGIN + (t / tx) * CA_STEP
+            val px = srcMap[0] + (ox * 2 + CA_TILE + 0.5f) / srcMap[2] - 0.5f - cx
+            val py = srcMap[1] + (oy * 2 + CA_TILE + 0.5f) / srcMap[2] - 0.5f - cy
+            xs[t] = kotlin.math.hypot(px, py) / rmax
+            dR[t] = raw[t * 4] * k; dB[t] = raw[t * 4 + 1] * k
+            sR[t] = if (raw[t * 4 + 2] > 0f) raw[t * 4 + 2] * k else -1f
+            sB[t] = if (raw[t * 4 + 3] > 0f) raw[t * 4 + 3] * k else -1f
+        }
+        val fr = fitCa(xs, dR, sR)
+        val fb = fitCa(xs, dB, sB)
+        fun desc(n: String, f: CaFit) = if (f.a != null) String.format(Locale.US, "%s köşede %.2f px (a1 %.3f, a3 %.3f, %s, %d karo)",
+            n, f.a[0] + f.a[1], f.a[0], f.a[1], if (f.cubic) "kübik" else "doğrusal", f.inliers) else "$n ${f.why} (${f.inliers} karo)"
+        Log.i(TAG, "Renk sapması: ${desc("R", fr)}; ${desc("B", fb)}; merkez ($cx, $cy)")
+
+        // Kanal kanal: ölçüldüyse o, ihmal edilebilirse sıfır, ölçülemediyse önceki ölçüm (yoksa sıfır)
+        var fromCache = false
+        fun pick(f: CaFit, off: Int): FloatArray = when {
+            f.a != null -> f.a
+            f.negligible -> floatArrayOf(0f, 0f)
+            cached != null -> { fromCache = true; cached.copyOfRange(off, off + 2) }
+            else -> floatArrayOf(0f, 0f)
+        }
+        val aR = pick(fr, 0)
+        val aB = pick(fb, 2)
+        // Önbellek yalnız tam karenin güvenilir ölçümüyle güncellenir (köşelere ulaşan kübik model)
+        if (!zoomed) {
+            val c = cached?.copyOf() ?: FloatArray(4)
+            var upd = false
+            if ((fr.a != null && fr.cubic) || fr.negligible) { c[0] = aR[0]; c[1] = aR[1]; upd = true }
+            if ((fb.a != null && fb.cubic) || fb.negligible) { c[2] = aB[0]; c[3] = aB[1]; upd = true }
+            if (upd) caCache[info.id] = c
+        }
+        if (aR.all { it == 0f } && aB.all { it == 0f }) return null
+        return CaModel(aR, aB, cx, cy, rmax, if (fromCache) "önceki çekimden" else "ölçüldü")
+    }
+
+    /**
+     * Karo ölçümlerine δ(x) = a1·x + a3·x³ oturtur (ağırlıklı en küçük kareler, sapanları 1 → 0,5 → 0,3 px
+     * eşikle ayıklayarak). Uyumlu karolar x = [CA_CUBIC_X]'e ulaşmıyorsa yalnız doğrusal terim.
+     */
+    private fun fitCa(x: FloatArray, d: FloatArray, sig: FloatArray): CaFit {
+        val n = x.size
+        val ok = BooleanArray(n) { sig[it] > 0f && sig[it] < CA_SIG_MAX && x[it] > 0.05f }
+        if (ok.count { it } < CA_MIN_TILES) return CaFit(null, false, false, ok.count { it }, "az karo")
+        val w = DoubleArray(n) { 1.0 / (sig[it] * sig[it] + CA_SIG_FLOOR * CA_SIG_FLOOR) }
+        val inl = ok.copyOf()
+        var a1 = 0.0; var a3 = 0.0; var cubic = true
+        for (thr in doubleArrayOf(1.0, 0.5, 0.3, 0.3)) {
+            if (inl.count { it } < CA_MIN_TILES) return CaFit(null, false, false, inl.count { it }, "az uyumlu karo")
+            var xm = 0f
+            for (i in 0 until n) if (inl[i]) xm = maxOf(xm, x[i])
+            cubic = xm >= CA_CUBIC_X
+            var m11 = 0.0; var m13 = 0.0; var m33 = 0.0; var b1 = 0.0; var b3 = 0.0
+            for (i in 0 until n) {
+                if (!inl[i]) continue
+                val u = x[i].toDouble(); val u3 = u * u * u
+                m11 += w[i] * u * u; m13 += w[i] * u * u3; m33 += w[i] * u3 * u3
+                b1 += w[i] * u * d[i]; b3 += w[i] * u3 * d[i]
+            }
+            if (cubic) {
+                val det = m11 * m33 - m13 * m13
+                if (kotlin.math.abs(det) < 1e-12) return CaFit(null, false, false, 0, "tekil")
+                a1 = (b1 * m33 - b3 * m13) / det; a3 = (m11 * b3 - m13 * b1) / det
+            } else {
+                if (m11 < 1e-12) return CaFit(null, false, false, 0, "tekil")
+                a1 = b1 / m11; a3 = 0.0
+            }
+            for (i in 0 until n) {
+                val u = x[i].toDouble()
+                val r = d[i] - (a1 * u + a3 * u * u * u)
+                inl[i] = ok[i] && kotlin.math.abs(r) < maxOf(thr, 3.0 * sig[i])
+            }
+        }
+        val cnt = inl.count { it }
+        if (cnt < CA_MIN_TILES) return CaFit(null, false, false, cnt, "az uyumlu karo")
+        val corner = a1 + a3
+        if (!corner.isFinite() || kotlin.math.abs(corner) > CA_MAX || kotlin.math.abs(a1 + 3 * a3) > 3 * CA_MAX) {
+            return CaFit(null, false, cubic, cnt, String.format(Locale.US, "şüpheli (köşede %.2f px)", corner))
+        }
+        var peak = 0.0
+        for (i in 0..20) { val u = i / 20.0; peak = maxOf(peak, kotlin.math.abs(a1 * u + a3 * u * u * u)) }
+        if (peak < CA_MIN) return CaFit(null, true, cubic, cnt, "ihmal edilebilir")
+        return CaFit(floatArrayOf(a1.toFloat(), a3.toFloat()), false, cubic, cnt, "")
+    }
+
+    /**
+     * Renk sapmasını düzeltir ([clean]: gölgeleme ve beyaz dengesi uygulanmış Bayer). Dönen: yeni tampon
+     * ([clean] silinmiş olur) ya da GPU belleği yetmezse null ([clean] değişmez).
+     */
+    private fun applyCa(clean: Int, qw: Int, qh: Int, cfa: IntArray, srcMap: FloatArray, m: CaModel): Int? {
+        var dif = 0
+        var out = 0
+        try {
+            clearGlErrors()
+            dif = newBuffer(qw.toLong() * qh * 8)
+            out = newBuffer(qw.toLong() * qh * 16)
+        } catch (e: GpuOomException) {
+            Log.w(TAG, "Renk sapması düzeltmesi atlandı", e)
+            if (dif != 0) deleteBuffer(dif)
+            clearGlErrors()
+            return null
+        }
+        val pos = IntArray(4).also { p -> for (k in 0..3) p[cfa[k]] = k }
+        for (name in arrayOf("ca_diff", "ca_fix")) {
+            use(name)
+            bindSsbo(3, clean); bindSsbo(4, dif); bindSsbo(5, if (name == "ca_diff") dif else out)
+            u2i("uSize", qw, qh); u4i("uPos", pos)
+            GLES20.glUniform3f(loc("uSrcMap"), srcMap[0], srcMap[1], srcMap[2])
+            u2f("uCenter", m.cx, m.cy); u1f("uRInv", 1f / m.rmax)
+            u2f("uCoefR", m.r[0], m.r[1]); u2f("uCoefB", m.b[0], m.b[1])
+            dispatch(qw, qh)
+        }
+        glCheck("renk sapması düzeltmesi")
+        deleteBuffer(dif)
+        deleteBuffer(clean)
+        return out
     }
 
     /**

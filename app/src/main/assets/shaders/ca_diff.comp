@@ -1,0 +1,69 @@
+// Yanal renk sapması düzeltmesi, 1. geçiş (v0.9): kırmızı ve mavi sitelerde yeşille hizalanmış renk farkı
+//   D(q) = C(q) - G(q'nun pikseli + δ·u)
+// Renk farkı kenarlarda bile yumuşaktır (gri kenarda ≈ 0); 2. geçiş (ca_fix) onu kaydırıp yeşile ekler.
+// Kanalı tek başına yarım çözünürlüklü düzlemde kaydırmak kenarlarda ayrıntı kaybettiriyordu (sınamada
+// saçağın yalnız %30'u gidiyordu). Veri: gölgeleme ve beyaz dengeden SONRA (gri kenarda R = G = B).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) readonly buffer Src { vec4 src[]; };
+layout(std430, binding = 5) writeonly buffer Dif { vec2 dif[]; };  // (D_R, D_B)
+uniform ivec2 uSize;    // dörtlü boyutu
+uniform ivec4 uPos;     // renk → dörtlü içindeki konum
+uniform vec3 uSrcMap;   // görüntü pikseli j → tam sensör: xy + (j + 0.5) / z - 0.5
+uniform vec2 uCenter;   // optik merkez (tam sensör)
+uniform float uRInv;    // 1 / rmax (tam sensör)
+uniform vec2 uCoefR;    // (a1, a3), tam sensör pikseli
+uniform vec2 uCoefB;
+
+// Ortak yardımcılar (ca_fix.comp'ta da aynısı)
+float pix(ivec2 j) {
+    j = clamp(j, ivec2(0), uSize * 2 - 1);
+    return src[(j.y >> 1) * uSize.x + (j.x >> 1)][(j.x & 1) + 2 * (j.y & 1)];
+}
+bool isG(ivec2 j) { int p = (j.x & 1) + 2 * (j.y & 1); return p == uPos.y || p == uPos.z; }
+// Tam çözünürlüklü yeşil: yeşil pikselde kendisi, kırmızı/mavide yöne duyarlı ortalama (kenar boyunca;
+// kırmızı/mavinin kendisi kaymış olduğu için kullanılmaz)
+float gFull(ivec2 j) {
+    if (isG(j)) return pix(j);
+    float l = pix(j - ivec2(1, 0)), r = pix(j + ivec2(1, 0)), u = pix(j - ivec2(0, 1)), d = pix(j + ivec2(0, 1));
+    float dh = abs(l - r);
+    float dv = abs(u - d);
+    float wh = 1.0 / (dh + 1.0e-4), wv = 1.0 / (dv + 1.0e-4);
+    return (wh * 0.5 * (l + r) + wv * 0.5 * (u + d)) / (wh + wv);
+}
+vec4 crw(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+float gAt(vec2 p) {   // Catmull-Rom, piksel koordinatı; aşma en yakın 4 değerle sınırlı
+    vec2 f = floor(p);
+    vec2 t = p - f;
+    ivec2 i = ivec2(f);
+    vec4 wx = crw(t.x), wy = crw(t.y);
+    float v = 0.0;
+    for (int y = 0; y < 4; y++) {
+        float row = 0.0;
+        for (int x = 0; x < 4; x++) row += wx[x] * gFull(i + ivec2(x - 1, y - 1));
+        v += wy[y] * row;
+    }
+    float a = gFull(i), b = gFull(i + ivec2(1, 0)), c = gFull(i + ivec2(0, 1)), d = gFull(i + ivec2(1, 1));
+    return clamp(v, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+// Pikselin kanal kayması (piksel birimi, görüntü ekseninde): C(p) ≈ G(p + s)
+vec2 shiftAt(vec2 j, vec2 coef) {
+    vec2 r = uSrcMap.xy + (j + 0.5) / uSrcMap.z - 0.5 - uCenter;
+    float rl = length(r);
+    if (rl < 1.0) return vec2(0.0);
+    float x = rl * uRInv;
+    return (coef.x * x + coef.y * x * x * x) * uSrcMap.z * (r / rl);
+}
+vec2 offOf(int pos) { return vec2(float(pos & 1), float(pos >> 1)); }
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= uSize.x || q.y >= uSize.y) return;
+    vec4 v = src[q.y * uSize.x + q.x];
+    vec2 jr = vec2(q) * 2.0 + offOf(uPos.x);
+    vec2 jb = vec2(q) * 2.0 + offOf(uPos.w);
+    dif[q.y * uSize.x + q.x] = vec2(v[uPos.x] - gAt(jr + shiftAt(jr, uCoefR)),
+                                    v[uPos.w] - gAt(jb + shiftAt(jb, uCoefB)));
+}

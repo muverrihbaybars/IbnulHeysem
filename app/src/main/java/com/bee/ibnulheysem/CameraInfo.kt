@@ -102,6 +102,8 @@ class CameraInfo(val id: String, val chars: CameraCharacteristics) {
     val preCorrectionArray: Rect? = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
     val pixelArray: Size? = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
 
+    val hqAberration: Boolean = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES)
+        ?.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY) == true
     val hqDistortionCorrection: Boolean = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)
         ?.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY) == true
 
