@@ -68,6 +68,7 @@ class MainActivity : Activity(), CameraListener {
     private lateinit var lensRow: LinearLayout
     private lateinit var lensWide: TextView
     private lateinit var lensMain: TextView
+    private lateinit var lensZoom: TextView
     private lateinit var lensMacro: TextView
     private lateinit var proPanel: LinearLayout
     private lateinit var proChips: LinearLayout
@@ -124,6 +125,7 @@ class MainActivity : Activity(), CameraListener {
         lensRow = findViewById(R.id.lensRow)
         lensWide = findViewById(R.id.lensWide)
         lensMain = findViewById(R.id.lensMain)
+        lensZoom = findViewById(R.id.lensZoom)
         lensMacro = findViewById(R.id.lensMacro)
         proPanel = findViewById(R.id.proPanel)
         proChips = findViewById(R.id.proChips)
@@ -150,13 +152,15 @@ class MainActivity : Activity(), CameraListener {
         controller.hdrEnabled = prefs.getBoolean("hdr", true)
         controller.nightEnabled = prefs.getBoolean("night", false)
         backId = prefs.getString("lens", ID_MAIN) ?: ID_MAIN
+        controller.zoom = if (backId == ID_MAIN && prefs.getInt("zoom", 1) == 2) 2 else 1
 
         lensWide.isEnabled = controller.isAvailable(ID_WIDE)
         lensMacro.isEnabled = controller.isAvailable(ID_MACRO)
         if ((backId == ID_WIDE && !lensWide.isEnabled) || (backId == ID_MACRO && !lensMacro.isEnabled)) backId = ID_MAIN
 
         lensWide.setOnClickListener { switchBack(ID_WIDE) }
-        lensMain.setOnClickListener { switchBack(ID_MAIN) }
+        lensMain.setOnClickListener { switchBack(ID_MAIN, 1) }
+        lensZoom.setOnClickListener { switchBack(ID_MAIN, 2) }
         lensMacro.setOnClickListener { switchBack(ID_MACRO) }
         findViewById<View>(R.id.flip).setOnClickListener {
             if (busy) return@setOnClickListener
@@ -314,19 +318,38 @@ class MainActivity : Activity(), CameraListener {
         if (started && texture.isAvailable) openCurrent() else updateLensUi()
     }
 
-    private fun switchBack(id: String) {
+    private fun switchBack(id: String, zoom: Int = 1) {
         if (busy) return
-        if (!useFront && backId == id) return
+        val zoomChanged = controller.zoom != zoom
+        controller.zoom = zoom
+        prefs.edit().putInt("zoom", zoom).apply()
+        if (!useFront && backId == id) {
+            // Aynı kamera: yalnız yakınlaştırma değişti, kamerayı yeniden açmaya gerek yok
+            if (zoomChanged) {
+                controller.updatePreview()
+                updateLensUi()
+                if (zoom == 2) toast(zoomHint())
+            }
+            return
+        }
         backId = id
         useFront = false
         prefs.edit().putString("lens", id).apply()
         reopen()
+        if (zoom == 2) toast(zoomHint())
+    }
+
+    private fun zoomHint() = when {
+        controller.nightEnabled -> "2x: gece modunda kırpılıp büyütülür"
+        controller.hdrEnabled -> "2x süper çözünürlük: el titremesinden ayrıntı toplanır, telefonu normal tutun"
+        else -> "2x: tek kare (HDR+ kapalı)"
     }
 
     private fun updateLensUi() {
         lensRow.visibility = if (useFront) View.INVISIBLE else View.VISIBLE
         lensWide.isSelected = backId == ID_WIDE
-        lensMain.isSelected = backId == ID_MAIN
+        lensMain.isSelected = backId == ID_MAIN && controller.zoom == 1
+        lensZoom.isSelected = backId == ID_MAIN && controller.zoom == 2
         lensMacro.isSelected = backId == ID_MACRO
     }
 
@@ -350,6 +373,7 @@ class MainActivity : Activity(), CameraListener {
         btnHdr.alpha = if (hdrCapable) 1f else 0.4f
         btnHdr.isSelected = controller.hdrEnabled && hdrCapable
         buildProItems(info)
+        lensZoom.isEnabled = !useFront && (info.zoom2Capable || info.id != ID_MAIN)
         hideStatus()
     }
 

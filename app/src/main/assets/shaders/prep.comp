@@ -9,13 +9,15 @@ uniform ivec4 uCfa;     // 2x2 konumdaki rengin sırası (0 R, 1 G_çift, 2 G_te
 uniform vec4 uWb;       // renk sırasıyla beyaz denge kazancı
 uniform vec2 uMapSize;  // gölgeleme haritası boyutu
 uniform float uClip;    // ham verinin kırpılma düzeyi (1; koyu kareyle kurtarılmışsa pozlama oranı)
+uniform vec4 uRegion;   // görüntünün tam sensördeki yeri (0..1): x, y, genişlik, yükseklik (2x yakınlaştırmada orta bölge)
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= uSize.x || p.y >= uSize.y) return;
     int i = p.y * uSize.x + p.x;
     vec4 v = acc[i];
-    vec2 uv = ((vec2(p) + 0.5) / vec2(uSize) * (uMapSize - 1.0) + 0.5) / uMapSize;
+    vec2 f = uRegion.xy + (vec2(p) + 0.5) / vec2(uSize) * uRegion.zw;
+    vec2 uv = (f * (uMapSize - 1.0) + 0.5) / uMapSize;
     vec4 sh = texture(shading, uv);
     vec4 gain;
     for (int k = 0; k < 4; k++) gain[k] = sh[uCfa[k]] * uWb[uCfa[k]];

@@ -1,0 +1,122 @@
+// Süper çözünürlük birleştirme (v0.7). Çıktı, girdinin iki kat sık bir Bayer ızgarasıdır (2x yakınlaştırmada
+// sensörün ortadaki çeyreği → tam boyutlu Bayer görüntü). Her çıktı pikseli için, karenin piksel altı
+// hizalamayla kaydırılmış koordinatında aynı renkteki en yakın 4 sensör pikseli uzaklığa göre (Gauss)
+// ağırlıklandırılıp toplanır. El titremesi her karede örnekleri başka bir piksel altı konuma düşürdüğü için
+// kareler birlikte tek karenin yakalayamadığı ince ayrıntıyı doldurur.
+// Sağlamlık: referansla gri farkı gürültüye göre büyükse (hareket, hizalama hatası) kare o noktada dışarıda kalır.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform highp sampler2D refGray;
+layout(binding = 1) uniform highp sampler2D altGray;
+layout(binding = 2) uniform highp sampler2D hotMask;   // 1: kullanılır, 0: sıcak/ölü piksel
+layout(binding = 3) uniform highp sampler2D flowTex;   // karo başına kaydırma (gri piksel), rgba32f
+layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };
+layout(std430, binding = 3) buffer Acc { vec4 acc[]; };
+layout(std430, binding = 4) buffer Wsum { float wsum[]; };  // kare (sağlamlık) ağırlıkları toplamı
+layout(std430, binding = 6) buffer Wch { vec4 wch[]; };     // kanal başına çekirdek ağırlıkları toplamı
+uniform ivec2 uOutSize;  // çıktı dörtlü boyutu
+uniform ivec2 uSize;     // girdi gri boyutu
+uniform ivec2 uRawSize;  // girdi RAW boyutu
+uniform int uStride;
+uniform vec4 uBlack;
+uniform float uInvRange;
+uniform float uExpScale;
+uniform ivec2 uTiles;
+uniform int uTile;
+uniform vec2 uOrigin;    // çıktı bölgesinin sol üst köşesi, girdi sensör pikseli
+uniform vec2 uNoise;     // varyans = S*x + O
+uniform vec2 uThresh;
+uniform float uLocal;    // yerel doku payı (0: yalnız gürültü)
+uniform vec2 uInvSigma2;  // 1 / (2 σ²): dar ve geniş çekirdek (σ sensör pikseli)
+uniform float uWide;      // geniş çekirdeğin payı: örnek seyrekse (tek kare, hareket) yumuşak ara değer
+uniform int uRef;        // 1: referans kare (kaydırma 0, ağırlık 1, birikimi başlatır)
+
+float rawAt(ivec2 p) { int i = p.y * uStride + p.x; uint w = raw[i >> 1]; return rawPx(i, w); }
+
+float G(highp sampler2D s, vec2 p) {
+    vec2 f = floor(p);
+    vec2 t = p - f;
+    ivec2 i = ivec2(f);
+    ivec2 m = uSize - 1;
+    float a = mix(texelFetch(s, clamp(i, ivec2(0), m), 0).r, texelFetch(s, clamp(i + ivec2(1, 0), ivec2(0), m), 0).r, t.x);
+    float b = mix(texelFetch(s, clamp(i + ivec2(0, 1), ivec2(0), m), 0).r, texelFetch(s, clamp(i + ivec2(1, 1), ivec2(0), m), 0).r, t.x);
+    return mix(a, b, t.y);
+}
+
+vec2 F(ivec2 t) { return texelFetch(flowTex, clamp(t, ivec2(0), uTiles - 1), 0).xy; }
+
+// Karo merkezleri arasında bilineer kaydırma (karo sınırında sıçrama olmasın)
+vec2 flowAt(vec2 g) {
+    vec2 tf = (g - (0.5 * float(uTile) - 0.5)) / float(uTile);
+    vec2 f = floor(tf);
+    vec2 t = tf - f;
+    ivec2 i = ivec2(f);
+    vec2 a = mix(F(i), F(i + ivec2(1, 0)), t.x);
+    vec2 b = mix(F(i + ivec2(0, 1)), F(i + ivec2(1, 1)), t.x);
+    return mix(a, b, t.y);
+}
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= uOutSize.x || o.y >= uOutSize.y) return;
+    int oi = o.y * uOutSize.x + o.x;
+
+    // Dörtlünün merkezi, referans gri koordinatında
+    vec2 sc = uOrigin + vec2(o) + 0.25;
+    vec2 gc = (sc - 0.5) * 0.5;
+    vec2 f = vec2(0.0);
+    float wr = 1.0;
+    if (uRef == 0) {
+        f = flowAt(gc);
+        // 3x3 ortalamaların farkı: kareler arasındaki örtüşme (aliasing) farkı ortalamada büyük ölçüde
+        // söner; hareket ve hizalama hatası sönmez. Eşik gürültüye ve yerel dokuya göre: ince dokuda
+        // piksel altı kaymanın yarattığı fark hareket sayılmasın (süper çözünürlüğün kullandığı bilgi bu).
+        float mr = 0.0, ma = 0.0, m2 = 0.0;
+        for (int oy = -1; oy <= 1; oy++) {
+            for (int ox = -1; ox <= 1; ox++) {
+                vec2 d = vec2(float(ox), float(oy));
+                float a = G(refGray, gc + d);
+                mr += a; m2 += a * a;
+                ma += G(altGray, gc + f + d);
+            }
+        }
+        mr /= 9.0; ma /= 9.0;
+        float lv = max(m2 / 9.0 - mr * mr, 0.0);
+        // Gri değer 4 pikselin, ortalama 9 gri pikselin ortalaması; iki karenin farkı (x2)
+        float nv = 2.0 * 0.25 * (uNoise.x * max(mr, 0.0) + uNoise.y) / 9.0;
+        float allow = sqrt(max(nv + uLocal * uLocal * lv, 1.0e-12));
+        wr = 1.0 - smoothstep(uThresh.x, uThresh.y, abs(mr - ma) / allow);
+        if (wr <= 0.0) return;
+    }
+
+    vec4 sum = vec4(0.0);
+    vec4 ws = vec4(0.0);
+    for (int k = 0; k < 4; k++) {
+        ivec2 kk = ivec2(k & 1, k >> 1);
+        // Çıktı pikselinin girdi (bu kare) sensör koordinatı
+        vec2 s = uOrigin + vec2(o) + vec2(kk) * 0.5 - 0.25 + 2.0 * f;
+        ivec2 a0 = ivec2(floor((s - vec2(kk)) * 0.5));
+        float sv = 0.0, sw = 0.0;
+        for (int b = 0; b <= 1; b++) {
+            for (int a = 0; a <= 1; a++) {
+                ivec2 q = 2 * (a0 + ivec2(a, b)) + kk;
+                if (q.x < 0 || q.y < 0 || q.x >= uRawSize.x || q.y >= uRawSize.y) continue;
+                vec2 d = vec2(q) - s;
+                float d2 = dot(d, d);
+                float w = (exp(-d2 * uInvSigma2.x) + uWide * exp(-d2 * uInvSigma2.y)) * texelFetch(hotMask, q, 0).r;
+                sv += w * (rawAt(q) - uBlack[k]);
+                sw += w;
+            }
+        }
+        sum[k] = sv * uInvRange * uExpScale;
+        ws[k] = sw;
+    }
+    if (uRef == 1) {
+        acc[oi] = sum;
+        wch[oi] = ws;
+        wsum[oi] = 1.0;
+    } else {
+        acc[oi] += wr * sum;
+        wch[oi] += wr * ws;
+        wsum[oi] += wr;
+    }
+}

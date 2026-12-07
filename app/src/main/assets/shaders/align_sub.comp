@@ -1,0 +1,85 @@
+// Süper çözünürlük (v0.7): en ince katmanda bulunan tam sayı kaydırmayı her karo için piksel altı
+// hassasiyete inceltir (Lucas-Kanade, birkaç yineleme). Gradyanlar referanstan alınır.
+// Sonuç gri piksel cinsinden kaydırmadır (1 gri piksel = 2 sensör pikseli).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform highp sampler2D refImg;
+layout(binding = 1) uniform highp sampler2D altImg;
+layout(std430, binding = 2) readonly buffer Align { ivec2 align[]; };
+layout(std430, binding = 7) writeonly buffer Flow { vec4 flow[]; }; // xy: kaydırma, z: güven (0..0,25)
+uniform ivec2 uSize;   // gri boyut
+uniform ivec2 uTiles;
+uniform int uTile;
+uniform int uIters;
+uniform float uMaxSub; // tam sayı tahminden en çok bu kadar sapılır (gri piksel)
+
+uniform int uBlur;
+
+float R0(ivec2 p) { return texelFetch(refImg, clamp(p, ivec2(0), uSize - 1), 0).r; }
+float A0(ivec2 p) { return texelFetch(altImg, clamp(p, ivec2(0), uSize - 1), 0).r; }
+// 3x3 binom süzgeci: gri görüntüdeki örtüşme (aliasing) piksel altı tahmini saptırmasın
+float R(ivec2 p) {
+    if (uBlur == 0) return R0(p);
+    float s = 4.0 * R0(p);
+    s += 2.0 * (R0(p + ivec2(1, 0)) + R0(p - ivec2(1, 0)) + R0(p + ivec2(0, 1)) + R0(p - ivec2(0, 1)));
+    s += R0(p + ivec2(1, 1)) + R0(p + ivec2(-1, 1)) + R0(p + ivec2(1, -1)) + R0(p - ivec2(1, 1));
+    return s / 16.0;
+}
+float At(ivec2 p) {
+    if (uBlur == 0) return A0(p);
+    float s = 4.0 * A0(p);
+    s += 2.0 * (A0(p + ivec2(1, 0)) + A0(p - ivec2(1, 0)) + A0(p + ivec2(0, 1)) + A0(p - ivec2(0, 1)));
+    s += A0(p + ivec2(1, 1)) + A0(p + ivec2(-1, 1)) + A0(p + ivec2(1, -1)) + A0(p - ivec2(1, 1));
+    return s / 16.0;
+}
+
+// r32f her GPU'da süzülemeyebilir: bilineer örnek elle
+float A(vec2 p) {
+    vec2 f = floor(p);
+    vec2 t = p - f;
+    ivec2 i = ivec2(f);
+    float a = mix(At(i), At(i + ivec2(1, 0)), t.x);
+    float b = mix(At(i + ivec2(0, 1)), At(i + ivec2(1, 1)), t.x);
+    return mix(a, b, t.y);
+}
+
+void main() {
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (t.x >= uTiles.x || t.y >= uTiles.y) return;
+    int ti = t.y * uTiles.x + t.x;
+    vec2 d = vec2(align[ti]);
+    ivec2 base = t * uTile;
+    ivec2 maxP = uSize - 1;
+
+    // Hessen matrisi (referans gradyanlarından, sabit)
+    float hxx = 0.0, hxy = 0.0, hyy = 0.0;
+    for (int j = 0; j < uTile; j++) {
+        for (int i = 0; i < uTile; i++) {
+            ivec2 p = min(base + ivec2(i, j), maxP);
+            float gx = 0.5 * (R(p + ivec2(1, 0)) - R(p - ivec2(1, 0)));
+            float gy = 0.5 * (R(p + ivec2(0, 1)) - R(p - ivec2(0, 1)));
+            hxx += gx * gx; hxy += gx * gy; hyy += gy * gy;
+        }
+    }
+    float det = hxx * hyy - hxy * hxy;
+    float tr = hxx + hyy;
+    // Düz ya da tek yönlü doku: piksel altı kaydırma güvenilmez, tam sayı kalır
+    if (tr <= 1.0e-12 || det < 0.02 * tr * tr) { flow[ti] = vec4(d, 0.0, 0.0); return; }
+
+    vec2 delta = vec2(0.0);
+    for (int it = 0; it < uIters; it++) {
+        float bx = 0.0, by = 0.0;
+        for (int j = 0; j < uTile; j++) {
+            for (int i = 0; i < uTile; i++) {
+                ivec2 p = min(base + ivec2(i, j), maxP);
+                float gx = 0.5 * (R(p + ivec2(1, 0)) - R(p - ivec2(1, 0)));
+                float gy = 0.5 * (R(p + ivec2(0, 1)) - R(p - ivec2(0, 1)));
+                float e = R(p) - A(vec2(p) + d + delta);
+                bx += gx * e; by += gy * e;
+            }
+        }
+        // alt(p + d + delta + u) ≈ ref(p)  →  H u = Σ g (ref - alt)
+        delta += vec2(hyy * bx - hxy * by, hxx * by - hxy * bx) / det;
+        if (any(greaterThan(abs(delta), vec2(uMaxSub)))) { flow[ti] = vec4(d, 0.0, 0.0); return; }
+    }
+    flow[ti] = vec4(d + delta, det / (tr * tr), 0.0);
+}

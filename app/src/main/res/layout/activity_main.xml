@@ -157,6 +157,7 @@
 
             <TextView android:id="@+id/lensWide" style="@style/Pill" android:text="0,6x" />
             <TextView android:id="@+id/lensMain" style="@style/Pill" android:text="1x" />
+            <TextView android:id="@+id/lensZoom" style="@style/Pill" android:text="2x" />
             <TextView android:id="@+id/lensMacro" style="@style/Pill" android:text="Makro" />
         </LinearLayout>
 

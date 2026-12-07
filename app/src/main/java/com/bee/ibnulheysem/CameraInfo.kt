@@ -44,6 +44,15 @@ class CameraInfo(val id: String, val chars: CameraCharacteristics) {
     val activeArray: Rect =
         chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: Rect(0, 0, 4000, 3000)
 
+    /** Önizlemede yakınlaştırma: Android 11+ CONTROL_ZOOM_RATIO aralığı (yoksa null: kırpma bölgesiyle). */
+    val zoomRatioRange: Range<Float>? =
+        if (android.os.Build.VERSION.SDK_INT >= 30) chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
+    val maxDigitalZoom: Float = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+
+    /** Bu kamerada 2x (orta bölge) çekim yapılabilir mi: yalnız ana kamera. */
+    val zoom2Capable: Boolean get() = kind == LensKind.MAIN &&
+        ((zoomRatioRange?.contains(2f) == true) || maxDigitalZoom >= 2f)
+
     val maxAfRegions: Int = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
     val maxAeRegions: Int = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
 

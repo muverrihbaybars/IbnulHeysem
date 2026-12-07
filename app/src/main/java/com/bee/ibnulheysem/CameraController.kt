@@ -134,6 +134,8 @@ class CameraController(private val context: Context, private val listener: Camer
     val processor = HdrProcessor(context)
     @Volatile var hdrEnabled = true
     @Volatile var nightEnabled = false
+    /** Kullanıcının seçtiği yakınlaştırma (1 ya da 2). Yalnız ana kamerada uygulanır ([zoomFor]). */
+    @Volatile var zoom = 1
     private var ringMode = false
     private var rawPaused = false
     private var hdrBroken = false
@@ -388,9 +390,40 @@ class CameraController(private val context: Context, private val listener: Camer
         return total - settings.evIndex
     }
 
+    /** Bu kamerada geçerli yakınlaştırma: 2x yalnız ana kamerada. */
+    fun zoomFor(ci: CameraInfo): Int = if (zoom == 2 && ci.zoom2Capable) 2 else 1
+
+    /**
+     * Önizleme ve ISP çıktıları (JPEG) için yakınlaştırma. RAW akışı bundan etkilenmez (her zaman tam
+     * sensör); 2x çok kareli çekimde orta bölgeyi biz keseriz. CONTROL_ZOOM_RATIO ile ölçüm bölgeleri
+     * yakınlaştırılmış görüş alanına göre tanımlanır, dokunarak odak ayrıca çevrilmez.
+     */
+    private fun applyZoom(b: CaptureRequest.Builder, ci: CameraInfo) {
+        val z = zoomFor(ci)
+        val zr = ci.zoomRatioRange
+        if (android.os.Build.VERSION.SDK_INT >= 30 && zr != null) {
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, if (z == 2) 2f else 1f.coerceIn(zr.lower, zr.upper))
+        } else if (z == 2) {
+            b.set(CaptureRequest.SCALER_CROP_REGION, cropRegion(ci))
+        }
+    }
+
+    /** Eski yöntem (Android 10): etkin alanın ortadaki çeyreği. */
+    private fun cropRegion(ci: CameraInfo): Rect {
+        val a = ci.activeArray
+        val w = a.width() / 2; val h = a.height() / 2
+        val l = a.left + (a.width() - w) / 2; val t = a.top + (a.height() - h) / 2
+        return Rect(l, t, l + w, t + h)
+    }
+
+    /** Ölçüm bölgeleri etkin alan koordinatında mı (eski kırpma yöntemiyle 2x: evet, orta bölgeye çevrilir). */
+    private fun legacyCrop(ci: CameraInfo) =
+        zoomFor(ci) == 2 && !(android.os.Build.VERSION.SDK_INT >= 30 && ci.zoomRatioRange != null)
+
     private fun applySettings(b: CaptureRequest.Builder, forPreview: Boolean) {
         val ci = info ?: return
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        applyZoom(b, ci)
 
         // Odak
         val manualFocus = settings.focusDiopters
@@ -529,7 +562,7 @@ class CameraController(private val context: Context, private val listener: Camer
 
     private fun meteringRect(ci: CameraInfo, nx: Float, ny: Float): MeteringRectangle {
         val (sx, sy) = ci.viewToSensor(nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))
-        val a: Rect = ci.activeArray
+        val a: Rect = if (legacyCrop(ci)) cropRegion(ci) else ci.activeArray
         val half = a.width() / 16
         val cx = a.left + (sx * a.width()).toInt()
         val cy = a.top + (sy * a.height()).toInt()
@@ -617,13 +650,18 @@ class CameraController(private val context: Context, private val listener: Camer
         updatePreviewInternal()
 
         val base = "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-        val job = HdrJob(frames, ci, jpegOrientation(ci), base, rawEnabled, biasStops, SystemClock.elapsedRealtime())
+        val z = zoomFor(ci)
+        // 2x: süper çözünürlük; birleştirilmiş DNG ve koyu kare yok (DNG'nin gölgeleme/bozulma bilgisi tam kareye göre)
+        val job = HdrJob(frames, ci, jpegOrientation(ci), base, rawEnabled && z == 1, biasStops,
+            SystemClock.elapsedRealtime(), zoom = z)
         activeJob = job
         // Sahnede kırpılan parlak bölge varsa koyu kare iste (işlemci onu kısa bir süre bekler)
         val ref = frames.last()
-        val clip = try { clippedFraction(ci, ref) } catch (e: Exception) { Log.w(TAG, "kırpılma ölçülemedi", e); 0f }
-        Log.i(TAG, "HDR+: kırpılan piksel oranı ${"%.4f".format(Locale.US, clip)}")
-        if (clip >= HDR_CLIP_FRACTION) requestDark(ci, job, ref.result)
+        if (z == 1) {
+            val clip = try { clippedFraction(ci, ref) } catch (e: Exception) { Log.w(TAG, "kırpılma ölçülemedi", e); 0f }
+            Log.i(TAG, "HDR+: kırpılan piksel oranı ${"%.4f".format(Locale.US, clip)}")
+            if (clip >= HDR_CLIP_FRACTION) requestDark(ci, job, ref.result)
+        }
         main.post {
             listener.onCaptureStarted(0L)
             listener.onProcessing(job.label, frames.size)
@@ -699,6 +737,7 @@ class CameraController(private val context: Context, private val listener: Camer
             b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
             if (ci.ois) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
             if (ci.shadingMap) b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+            applyZoom(b, ci)
             b.setTag(DarkTag(job))
             job.darkExpected = true
             stillRawExpected++
@@ -769,8 +808,9 @@ class CameraController(private val context: Context, private val listener: Camer
 
         val base = "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val frameMs = maxOf(exp / 1_000_000L, 33L)
-        val job = NightJob(ci, jpegOrientation(ci), base, rawEnabled, n, extraGain.toFloat(),
-            timeoutMs = n * frameMs + 6000L, startMs = SystemClock.elapsedRealtime(), night = night)
+        val z = zoomFor(ci)
+        val job = NightJob(ci, jpegOrientation(ci), base, rawEnabled && z == 1, n, extraGain.toFloat(),
+            timeoutMs = n * frameMs + 6000L, startMs = SystemClock.elapsedRealtime(), night = night, zoom = z)
 
         try {
             val reqs = (0 until n).map {
@@ -794,6 +834,7 @@ class CameraController(private val context: Context, private val listener: Camer
                 b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
                 if (ci.ois) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
                 if (ci.shadingMap) b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                applyZoom(b, ci)   // önizleme çekim sırasında 1x'e sıçramasın
                 b.setTag(NightTag(job))
                 b.build()
             }
@@ -899,6 +940,7 @@ class CameraController(private val context: Context, private val listener: Camer
                 val secs = (SystemClock.elapsedRealtime() - job.startMs) / 1000.0
                 val summary = String.format(Locale("tr"), "%s %d kare · %.1f sn", job.label, output.frameCount, secs) +
                     (if ((job as? HdrJob)?.darkUsed == true) " · parlak bölge kurtarıldı" else "") +
+                    (if (job.superRes) " · süper çözünürlük" else "") +
                     (if (job.distortionFixed && job.info.kind != LensKind.MAIN) " · bozulma düzeltildi" else "") +
                     (job.note?.let { " · $it" } ?: "")
                 main.post {
@@ -932,7 +974,9 @@ class CameraController(private val context: Context, private val listener: Camer
             ex.setAttribute(ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER)
             ex.setAttribute(ExifInterface.TAG_MODEL, android.os.Build.MODEL)
             val extra = if ((job as? HdrJob)?.darkUsed == true) " +dark" else ""
-            ex.setAttribute(ExifInterface.TAG_SOFTWARE, "IbnulHeysem ${job.label} ${job.mergedCount} frames$extra")
+            val sr = if (job.superRes) " superres" else ""
+            ex.setAttribute(ExifInterface.TAG_SOFTWARE, "IbnulHeysem ${job.label} ${job.mergedCount} frames$extra$sr")
+            if (job.zoom == 2) ex.setAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO, "2/1")
             ex.setAttribute(ExifInterface.TAG_DATETIME, now)
             ex.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
             ex.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
@@ -955,7 +999,8 @@ class CameraController(private val context: Context, private val listener: Camer
         }
         return buildString {
             appendLine("İbnü'l Heysem ${job.label} hata raporu")
-            appendLine("Kamera ${job.info.id}, $count, döndürme ${job.rotation}")
+            appendLine("Kamera ${job.info.id}, $count, döndürme ${job.rotation}, yakınlaştırma ${job.zoom}x" +
+                if (job.zoom == 2) (if (job.superRes) " (süper çözünürlük)" else " (kırpma)") else "")
             if (r != null) appendLine("ISO ${r.get(CaptureResult.SENSOR_SENSITIVITY)}, pozlama ${r.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns")
             appendLine("Birleştirilen kare: ${job.mergedCount}" + (job.note?.let { " ($it)" } ?: ""))
             appendLine("GPU: ${processor.gpuInfo}" + (processor.initError?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""))

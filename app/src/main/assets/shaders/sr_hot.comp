@@ -1,0 +1,37 @@
+// Süper çözünürlük (v0.7): referans karede sıcak/ölü piksel haritası (1: kullanılır, 0: kusurlu).
+// Kusurlu pikseller sensörde sabit yerde olduğundan bütün karelerde aynı haritayla atlanır;
+// yoksa el titremesiyle her karede başka bir çıktı noktasına düşüp silik nokta izi bırakırlardı.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };
+layout(r32f, binding = 0) writeonly uniform highp image2D outMask;
+uniform ivec2 uRawSize;
+uniform int uStride;
+uniform vec4 uBlack;
+uniform float uInvRange;
+uniform float uRatio;
+uniform float uFloor;
+
+float V(ivec2 p) {
+    int i = p.y * uStride + p.x;
+    uint w = raw[i >> 1];
+    return (rawPx(i, w) - uBlack[(p.y & 1) * 2 + (p.x & 1)]) * uInvRange;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uRawSize.x || p.y >= uRawSize.y) return;
+    float v = V(p);
+    float mx = -1.0e9, mn = 1.0e9;
+    for (int dy = -2; dy <= 2; dy += 2) {
+        for (int dx = -2; dx <= 2; dx += 2) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = p + ivec2(dx, dy);
+            if (q.x < 0 || q.y < 0 || q.x >= uRawSize.x || q.y >= uRawSize.y) continue;
+            float n = V(q);
+            mx = max(mx, n); mn = min(mn, n);
+        }
+    }
+    bool hot = v > max(mx, 0.0) * uRatio + uFloor;
+    bool dead = v * uRatio + uFloor < mn;
+    imageStore(outMask, p, vec4((hot || dead) ? 0.0 : 1.0));
+}

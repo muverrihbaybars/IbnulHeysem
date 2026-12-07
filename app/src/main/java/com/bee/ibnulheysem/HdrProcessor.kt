@@ -35,6 +35,8 @@ abstract class Shot(
     val baseName: String,
     val saveDng: Boolean,
     val startMs: Long,
+    /** 1: normal; 2: 2x yakınlaştırma (sensörün ortadaki çeyreği; HDR+'da süper çözünürlük). */
+    val zoom: Int = 1,
 ) {
     /** İşlemede seçilen referans karenin çekim sonucu (EXIF ve DNG için). */
     @Volatile var refResult: TotalCaptureResult? = null
@@ -44,6 +46,8 @@ abstract class Shot(
     @Volatile var note: String? = null
     /** Bitirmede lens bozulması düzeltildi. */
     @Volatile var distortionFixed = false
+    /** 2x çekim süper çözünürlükle birleştirildi (değilse kırpılıp büyütüldü). */
+    @Volatile var superRes = false
     abstract val label: String
     /** Görüntüleri bırakır (kamera kapanırken). */
     abstract fun releaseImages()
@@ -61,10 +65,11 @@ class HdrJob(
     saveDng: Boolean,
     val evBiasStops: Float,
     startMs: Long,
-) : Shot(info, rotation, baseName, saveDng, startMs) {
+    zoom: Int = 1,
+) : Shot(info, rotation, baseName, saveDng, startMs, zoom) {
     private val lock = Object()
     private var released = false
-    override val label get() = "HDR+"
+    override val label get() = if (zoom == 2) "HDR+ 2x" else "HDR+"
 
     // Koyu kare (parlak bölge kurtarma)
     @Volatile var darkExpected = false
@@ -125,14 +130,15 @@ class NightJob(
     val timeoutMs: Long,
     startMs: Long,
     val night: Boolean = true,
-) : Shot(info, rotation, baseName, saveDng, startMs) {
+    zoom: Int = 1,
+) : Shot(info, rotation, baseName, saveDng, startMs, zoom) {
     val queue = java.util.concurrent.LinkedBlockingQueue<RawFrame>()
     val failed = java.util.concurrent.atomic.AtomicInteger(0)
     /** Kamera bütün istekleri bitirdi (başarılı ya da değil). */
     @Volatile var captureEnded = false
     private val lock = Object()
     private var cancelled = false
-    override val label get() = if (night) "Gece" else "${info.kind.label} HDR+"
+    override val label get() = (if (night) "Gece" else "${info.kind.label} HDR+") + if (zoom == 2) " 2x" else ""
 
     val isCancelled get() = synchronized(lock) { cancelled }
 
@@ -234,13 +240,53 @@ class HdrProcessor(private val context: Context) {
         /** Wiener birleştirmede piksel başına ağırlık yok; etkin kare sayısı ≈ bu pay × kare sayısı. */
         const val DN_WIENER_EFF = 0.7f
 
+        // Süper çözünürlük (v0.7, 2x yakınlaştırmada HDR+). Sensörün ortadaki çeyreği, iki kat sık bir
+        // Bayer ızgarasına birleştirilir: el titremesi her karede örnekleri başka bir piksel altı konuma
+        // düşürdüğü için kareler tek karenin yakalayamadığı ayrıntıyı doldurur.
+        // Sentetik sınama (8 kare, ±8 px titreme, ±0,1° dönme, ISO 200 ve 800): dijital zooma göre
+        // +4,4…+5,2 dB; 0,33 devir/piksel desende karşıtlık 0,10 → 0,52, 0,42'de 0 → 0,32;
+        // hareketli nesnede iz yok. Hizalama hatası (afin modelle) ortanca 0,035 sensör pikseli.
+        const val ZOOM_MARGIN = 128        // kırpmanın çevresinde yüklenen pay (sensör pikseli; titreme için)
+        const val SR_ITERS = 6             // piksel altı hizalama (Lucas-Kanade) yinelemesi
+        const val SR_MAX_SUB = 1.0f        // tam sayı tahminden en çok sapma (gri piksel)
+        const val SR_SIGMA = 0.4f          // örnek çekirdeği (sensör pikseli); 0,5: daha yumuşak, 0,35: kazanç yok
+        const val SR_WIDE_SIGMA = 1.0f     // yalnız referans karede geniş çekirdek (örnek seyrekse yumuşak ara değer)
+        const val SR_WIDE = 0.1f           // geniş çekirdeğin payı (0,2–0,4: daha yumuşak)
+        const val SR_LOCAL = 0.5f          // sağlamlık eşiğinde yerel doku payı (0: ince dokuda kareler atılır; 1+: hareketli nesnede iz riski)
+        const val SR_EFF = 0.6f            // gürültü azaltma için etkin kare sayısı / kare ağırlıkları toplamı (sınamada 0,58)
+        const val SR_FIT_KEEP = 0.25f      // karonun kendi kaydırması modelden bundan az sapıyorsa korunur (gri piksel)
+        const val SR_MIN_CONF = 0.02f      // dokusuz (güvensiz) karolarda modelin kaydırması kullanılır
+        const val ZOOM_SHARPEN = 1.0f      // 2x çekimde keskinleştirme çarpanı (lensin değerine göre)
+
         private val NIGHT_SHADERS = setOf("clear", "wiener", "sharp")
         private val DENOISE_SHADERS = setOf("dn_prep", "dn_luma", "dn_chroma")
+        private val SR_SHADERS = setOf("align_sub", "sr_hot", "sr_merge", "sr_norm")
         /** Derlenemezse yalnız ilgili özellik kapanır (çekim yine çalışır). */
-        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + setOf("hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
+        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS +
+            setOf("hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
             "dng", "hotpix", "prep", "demosaic", "output", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up",
-            "dn_prep", "dn_luma", "dn_chroma")
+            "dn_prep", "dn_luma", "dn_chroma", "align_sub", "sr_hot", "sr_merge", "sr_norm")
+
+        /**
+         * 2x yakınlaştırmada kullanılan orta bölge (tam RAW koordinatı): x, y, genişlik, yükseklik.
+         * Başlangıç çift sayı (Bayer düzeni korunur).
+         */
+        fun zoomRegion(w: Int, h: Int): IntArray {
+            val iw = (w / 2) and 1.inv()
+            val ih = (h / 2) and 1.inv()
+            return intArrayOf(((w - iw) / 2) and 1.inv(), ((h - ih) / 2) and 1.inv(), iw, ih)
+        }
+
+        /** 2x çekimde GPU'ya yüklenen dikdörtgen: orta bölge + titreme payı (tam RAW koordinatı). */
+        fun zoomUploadRect(w: Int, h: Int): IntArray {
+            val z = zoomRegion(w, h)
+            val x0 = (z[0] - ZOOM_MARGIN).coerceAtLeast(0) and 1.inv()
+            val y0 = (z[1] - ZOOM_MARGIN).coerceAtLeast(0) and 1.inv()
+            val x1 = minOf(w, z[0] + z[2] + ZOOM_MARGIN)
+            val y1 = minOf(h, z[1] + z[3] + ZOOM_MARGIN)
+            return intArrayOf(x0, y0, (x1 - x0) and 1.inv(), (y1 - y0) and 1.inv())
+        }
 
         // Sensör renk düzeni → 2x2 konumdaki rengin sırası (0 R, 1 G_çift, 2 G_tek, 3 B)
         fun cfaColors(arrangement: Int): IntArray = when (arrangement) {
@@ -268,6 +314,9 @@ class HdrProcessor(private val context: Context) {
         private set
     /** Gece modu shader'larından biri derlenemediyse hata metni. */
     @Volatile var nightError: String? = null
+        private set
+    /** Süper çözünürlük shader'larından biri derlenemediyse hata metni (2x çekim kırpılıp büyütülür). */
+    @Volatile var srError: String? = null
         private set
     /** GPU sorununda telefona kaydedilecek ayrıntılı rapor (yoksa null). */
     @Volatile var gpuReport: String? = null
@@ -381,6 +430,9 @@ class HdrProcessor(private val context: Context) {
         val core = errors.keys.filter { it !in OPTIONAL_SHADERS }
         if (errors.keys.any { it in NIGHT_SHADERS }) {
             nightError = "Gece modu shader'ı derlenemedi (${errors.keys.filter { it in NIGHT_SHADERS }.joinToString()})"
+        }
+        if (errors.keys.any { it in SR_SHADERS }) {
+            srError = "Süper çözünürlük shader'ı derlenemedi (${errors.keys.filter { it in SR_SHADERS }.joinToString()})"
         }
         return if (core.isEmpty()) "" else "GPU shader'ı derlenemedi (${core.joinToString()})"
     }
@@ -532,19 +584,40 @@ class HdrProcessor(private val context: Context) {
 
     // ------------------------------------------------------------------ işleme
 
-    /** GPU'daki bir RAW kare. */
-    private class Up(val buf: Int, val stride: Int, val w: Int, val h: Int, val meta: FrameMeta, val result: TotalCaptureResult)
+    /**
+     * GPU'daki bir RAW kare. 2x çekimde yalnız orta bölge + pay yüklenir: [cx], [cy] yüklenen dikdörtgenin
+     * tam RAW'daki sol üst köşesi, [fullW] x [fullH] tam RAW boyutu.
+     */
+    private class Up(val buf: Int, val stride: Int, val w: Int, val h: Int, val meta: FrameMeta, val result: TotalCaptureResult,
+                     val cx: Int = 0, val cy: Int = 0, val fullW: Int = w, val fullH: Int = h)
 
-    private fun upload(info: CameraInfo, f: RawFrame): Up {
+    private fun upload(info: CameraInfo, f: RawFrame, zoom: Int = 1): Up {
         val plane = f.image.planes[0]
         val buf = plane.buffer
-        val id = newBuffer(buf.remaining().toLong(), buf)
-        return Up(id, plane.rowStride / 2, f.image.width, f.image.height, meta(info, f.result), f.result)
+        val fw = f.image.width
+        val fh = f.image.height
+        if (zoom != 2) {
+            val id = newBuffer(buf.remaining().toLong(), buf)
+            return Up(id, plane.rowStride / 2, fw, fh, meta(info, f.result), f.result)
+        }
+        // Orta bölgeyi satır satır sıkıştırarak kopyala (GPU'da ~1/3 yer)
+        val r = zoomUploadRect(fw, fh)
+        val rowBytes = r[2] * 2
+        val dst = ByteBuffer.allocateDirect(rowBytes * r[3]).order(ByteOrder.nativeOrder())
+        val src = buf.duplicate()
+        for (y in 0 until r[3]) {
+            val off = (r[1] + y) * plane.rowStride + r[0] * 2
+            src.limit(off + rowBytes).position(off)
+            dst.put(src)
+        }
+        dst.flip()
+        val id = newBuffer(rowBytes.toLong() * r[3], dst)
+        return Up(id, r[2], r[2], r[3], meta(info, f.result), f.result, r[0], r[1], fw, fh)
     }
 
     private fun runHdr(job: HdrJob, onUploaded: () -> Unit): HdrOutput {
         try {
-            val ups = job.withImages { job.frames.map { upload(job.info, it) } } ?: throw IllegalStateException("Kamera kapandı")
+            val ups = job.withImages { job.frames.map { upload(job.info, it, job.zoom) } } ?: throw IllegalStateException("Kamera kapandı")
             job.releaseImages()
             // Koyu kare: halka kareler kopyalanırken genelde gelmiş olur
             var dark: Up? = null
@@ -554,7 +627,7 @@ class HdrProcessor(private val context: Context) {
                 if (f != null) {
                     try {
                         clearGlErrors()
-                        dark = upload(job.info, f)
+                        dark = upload(job.info, f, job.zoom)
                     } catch (e: GpuOomException) {
                         clearGlErrors()
                         job.note = "koyu kare için GPU belleği yetmedi"
@@ -596,7 +669,7 @@ class HdrProcessor(private val context: Context) {
                     // Önceki bir işten kalan hata bayrağı bu kareye yüklenmesin
                     clearGlErrors()
                     val up = try {
-                        job.ifActive { upload(job.info, f) } ?: return
+                        job.ifActive { upload(job.info, f, job.zoom) } ?: return
                     } catch (e: GpuOomException) {
                         full = true
                         clearGlErrors()
@@ -719,7 +792,7 @@ class HdrProcessor(private val context: Context) {
 
     /**
      * Hizalama, birleştirme ve bitirme. [wiener]: gece modu (frekans alanında birleştirme),
-     * değilse piksel düzeyinde sağlam birleştirme.
+     * değilse piksel düzeyinde sağlam birleştirme; 2x HDR+'da süper çözünürlük (iki kat sık ızgaraya).
      * Önce [initial] kareler, sonra [next] null dönene dek gelen kareler birleştirilir; her kare
      * birleştirilir birleştirilmez GPU'dan silinir. Kareler bitince [onStreamEnd] çağrılır.
      * Birleştirme sırasında GPU belleği biterse hata verilmez: o ana kadar birleştirilen karelerle devam edilir.
@@ -735,6 +808,14 @@ class HdrProcessor(private val context: Context) {
         val refMeta = refUp.meta
         val refRes = refUp.result
         job.refResult = refRes
+        val zoomed = job.zoom == 2 && (refUp.w < refUp.fullW || refUp.h < refUp.fullH)
+        // Süper çözünürlük: 2x HDR+ (gece/makro Wiener yolu kırpılıp büyütülür)
+        val sr = zoomed && !wiener && SR_SHADERS.all { it in programs }
+        job.superRes = sr
+        // Orta bölge (tam RAW) ve yüklenen dikdörtgendeki yeri
+        val zr = zoomRegion(refUp.fullW, refUp.fullH)
+        val zox = zr[0] - refUp.cx
+        val zoy = zr[1] - refUp.cy
 
         // Gürültü modeli (normalleştirilmiş [0,1] sinyal için varyans = S*x + O)
         var s = 0.0; var o = 0.0
@@ -755,8 +836,20 @@ class HdrProcessor(private val context: Context) {
         val gRef = IntArray(4) { newTexture(sizes[it][0], sizes[it][1], GLES30.GL_R32F) }
         val gAlt = IntArray(4) { newTexture(sizes[it][0], sizes[it][1], GLES30.GL_R32F) }
         val aligns = IntArray(4) { newBuffer(tiles[it][0].toLong() * tiles[it][1] * 8) }
-        val acc = newBuffer(qw.toLong() * qh * 16)
-        val wsum = newBuffer(qw.toLong() * qh * 4)
+        // Birikim: normalde girdi dörtlüsü başına; süper çözünürlükte orta bölgenin her sensör pikseli bir
+        // çıktı dörtlüsü (çıktı Bayer'i orta bölgenin iki katı)
+        val aqw = if (sr) zr[2] else qw
+        val aqh = if (sr) zr[3] else qh
+        val acc = newBuffer(aqw.toLong() * aqh * 16)
+        val wsum = newBuffer(aqw.toLong() * aqh * 4)
+        // Süper çözünürlük kaynakları
+        val nt = tiles[0][0] * tiles[0][1]
+        val wch = if (sr) newBuffer(aqw.toLong() * aqh * 16) else 0
+        val flowBuf = if (sr) newBuffer(nt.toLong() * 16) else 0
+        val flowTex = if (sr) newTexture(tiles[0][0], tiles[0][1], GLES30.GL_RGBA32F) else 0
+        val hotMask = if (sr) newTexture(W, H, GLES30.GL_R32F) else 0
+        val flowHost = if (sr) ByteBuffer.allocateDirect(nt * 16).order(ByteOrder.nativeOrder()) else null
+        var fitOk = 0
 
         fun pyramid(u: Up, g: IntArray) {
             val m = u.meta
@@ -795,6 +888,40 @@ class HdrProcessor(private val context: Context) {
             }
         }
 
+        /** Piksel altı hizalama + el titremesi modeli; sonuç flowTex'e yüklenir. */
+        fun alignSub() {
+            use("align_sub")
+            bindSampler(0, gRef[0]); bindSampler(1, gAlt[0]); bindSsbo(2, aligns[0]); bindSsbo(7, flowBuf)
+            u2i("uSize", qw, qh); u2i("uTiles", tiles[0][0], tiles[0][1]); u1i("uTile", TILE[0])
+            u1i("uIters", SR_ITERS); u1f("uMaxSub", SR_MAX_SUB); u1i("uBlur", 1)
+            dispatch(tiles[0][0], tiles[0][1], 8)
+            val fl = FloatArray(nt * 4)
+            mapBuffer(flowBuf, nt * 16) { it.asFloatBuffer().get(fl) }
+            if (fitFlow(fl, tiles[0][0], tiles[0][1], TILE[0])) fitOk++
+            flowHost!!.clear()
+            flowHost.asFloatBuffer().put(fl)
+            flowHost.position(0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, flowTex)
+            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, tiles[0][0], tiles[0][1], GLES30.GL_RGBA, GLES20.GL_FLOAT, flowHost)
+        }
+
+        fun srPass(u: Up, isRef: Boolean) {
+            val m = u.meta
+            use("sr_merge")
+            bindSampler(0, gRef[0]); bindSampler(1, gAlt[0]); bindSampler(2, hotMask); bindSampler(3, flowTex)
+            bindSsbo(0, u.buf); bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(6, wch)
+            u2i("uOutSize", aqw, aqh); u2i("uSize", qw, qh); u2i("uRawSize", u.w, u.h)
+            u1i("uStride", u.stride); u4f("uBlack", m.black); u1f("uInvRange", 1f / m.range)
+            u1f("uExpScale", (refMeta.exposure / m.exposure).toFloat())
+            u2i("uTiles", tiles[0][0], tiles[0][1]); u1i("uTile", TILE[0])
+            u2f("uOrigin", zox.toFloat(), zoy.toFloat())
+            u2f("uNoise", s.toFloat(), o.toFloat()); u2f("uThresh", THRESH_LO, THRESH_HI); u1f("uLocal", SR_LOCAL)
+            u2f("uInvSigma2", 1f / (2f * SR_SIGMA * SR_SIGMA), 1f / (2f * SR_WIDE_SIGMA * SR_WIDE_SIGMA))
+            u1f("uWide", if (isRef) SR_WIDE else 0f)
+            u1i("uRef", if (isRef) 1 else 0)
+            dispatch(aqw, aqh)
+        }
+
         // Wiener karoları 8 piksel adımla, -8'den başlayarak bütün görüntüyü örter
         val mx = (qw + 7) / 8 + 1
         val my = (qh + 7) / 8 + 1
@@ -817,7 +944,15 @@ class HdrProcessor(private val context: Context) {
 
         // Referans
         pyramid(refUp, gRef)
-        if (wiener) {
+        if (sr) {
+            // Sıcak/ölü piksel haritası (sensörde sabit: bütün karelerde aynı harita)
+            use("sr_hot")
+            bindSsbo(0, refUp.buf); bindImage(0, hotMask, GLES31.GL_WRITE_ONLY, GLES30.GL_R32F)
+            u2i("uRawSize", W, H); u1i("uStride", refUp.stride); u4f("uBlack", refMeta.black)
+            u1f("uInvRange", 1f / refMeta.range); u1f("uRatio", HOT_RATIO); u1f("uFloor", HOT_FLOOR)
+            dispatch(W, H)
+            srPass(refUp, isRef = true)
+        } else if (wiener) {
             // Ağırlık 1; Wiener'de her kare pencereli olarak tam ağırlıkla eklendiğinden sonuç bitirmede
             // birleştirilen kare sayısına bölünür (uNorm)
             use("clear")
@@ -841,9 +976,12 @@ class HdrProcessor(private val context: Context) {
                 if (stop) return
                 pyramid(u, gAlt)
                 align()
+                if (sr) alignSub()
                 GLES20.glFinish()
                 if (oomPending("hizalama, kare ${merged + 1}")) { stop = true; return }
-                if (wiener) {
+                if (sr) {
+                    srPass(u, isRef = false)
+                } else if (wiener) {
                     wienerPass(u, refOnly = false)
                 } else {
                     val m = u.meta
@@ -873,9 +1011,25 @@ class HdrProcessor(private val context: Context) {
         // Bitirmede birleştirilmiş toplam bu katsayıyla çarpılır (Wiener: kare sayısına böl)
         val norm = if (wiener) 1f / n else 1f
 
+        if (sr) {
+            use("sr_norm")
+            bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(6, wch)
+            u2i("uSize", aqw, aqh); u1f("uEff", SR_EFF)
+            dispatch(aqw, aqh)
+            glCheck("süper çözünürlük")
+            deleteBuffer(wch); deleteBuffer(flowBuf); deleteTexture(flowTex); deleteTexture(hotMask)
+            Log.i(TAG, "Süper çözünürlük: $n kare, el titremesi modeli ${fitOk}/${n - 1} karede oturdu")
+        }
+        // Piramit artık gerekmez (bitirmede bellek açılsın)
+        if (dark == null || sr) {
+            gRef.forEach { deleteTexture(it) }; gAlt.forEach { deleteTexture(it) }
+        }
+
         // Parlak bölge kurtarma: koyu kareyi referansa hizala, kırpılmış kanalları ondan tamamla
         var clipLevel = 1f
-        if (dark != null) {
+        if (dark != null && sr) {
+            deleteBuffer(dark.buf)   // süper çözünürlükte koyu kare kullanılmaz (istenmez de)
+        } else if (dark != null) {
             try {
                 val ratio = (refMeta.exposure / dark.meta.exposure).toFloat()
                 pyramid(dark, gAlt)
@@ -901,9 +1055,19 @@ class HdrProcessor(private val context: Context) {
         }
         val tMerge = SystemClock.elapsedRealtime()
 
-        // Birleştirilmiş DNG (isteğe bağlı)
+        // Bitirilen görüntü: normalde yüklenen kare; süper çözünürlükte orta bölgenin iki katı
+        val fqw = aqw
+        val fqh = aqh
+        val FW = fqw * 2
+        val FH = fqh * 2
+        // Bitirilen görüntünün tam RAW'daki yeri: (başlangıç, ölçek); piksel j → başlangıç + (j + 0,5) / ölçek - 0,5
+        val srcOx = if (sr) zr[0] else refUp.cx
+        val srcOy = if (sr) zr[1] else refUp.cy
+        val srcZ = if (sr) 2 else 1
+
+        // Birleştirilmiş DNG (isteğe bağlı; 2x çekimde yok: DNG'nin gölgeleme/bozulma bilgisi tam kareye göre)
         var dng: ByteBuffer? = null
-        if (job.saveDng) {
+        if (job.saveDng && !zoomed) {
             val out = newBuffer(W.toLong() * H * 2)
             use("dng")
             bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(5, out)
@@ -919,11 +1083,11 @@ class HdrProcessor(private val context: Context) {
         val shading = shadingTexture(refRes)
         val cfa = cfaColors(info.chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0)
         // Normalleştir + sıcak piksel temizliği (ayrı tampona; komşular okunurken üzerine yazılmasın)
-        var clean = newBuffer(qw.toLong() * qh * 16)
+        var clean = newBuffer(fqw.toLong() * fqh * 16)
         use("hotpix")
         bindSsbo(3, acc); bindSsbo(4, wsum); bindSsbo(5, clean)
-        u2i("uSize", qw, qh); u1f("uNorm", norm); u1f("uRatio", HOT_RATIO); u1f("uFloor", HOT_FLOOR)
-        dispatch(qw, qh)
+        u2i("uSize", fqw, fqh); u1f("uNorm", norm); u1f("uRatio", HOT_RATIO); u1f("uFloor", HOT_FLOOR)
+        dispatch(fqw, fqh)
         deleteBuffer(acc)
         glCheck("sıcak piksel")
 
@@ -932,7 +1096,7 @@ class HdrProcessor(private val context: Context) {
         val neff = if (wiener) (DN_WIENER_EFF * n).coerceAtLeast(1f) else 0f
         val dnStrength = info.profile.denoise
         if (dnStrength > 0f) {
-            val d = denoise(clean, wsum, qw, qh, cfa, s.toFloat(), o.toFloat(), neff, dnStrength)
+            val d = denoise(clean, wsum, fqw, fqh, cfa, s.toFloat(), o.toFloat(), neff, dnStrength)
             if (d == null) { if (job.note == null) job.note = "gürültü azaltma atlandı" } else clean = d
         }
         deleteBuffer(wsum)
@@ -940,9 +1104,13 @@ class HdrProcessor(private val context: Context) {
 
         use("prep")
         bindSampler(0, shading.first); bindSsbo(3, clean)
-        u2i("uSize", qw, qh); u4i("uCfa", cfa); u4f("uWb", wb); u2f("uMapSize", shading.second.toFloat(), shading.third.toFloat())
+        u2i("uSize", fqw, fqh); u4i("uCfa", cfa); u4f("uWb", wb); u2f("uMapSize", shading.second.toFloat(), shading.third.toFloat())
         u1f("uClip", clipLevel)
-        dispatch(qw, qh)
+        // Görüntünün tam sensördeki yeri (gölgeleme haritası tam sensöre göre)
+        u4f("uRegion", floatArrayOf(
+            srcOx.toFloat() / refUp.fullW, srcOy.toFloat() / refUp.fullH,
+            FW.toFloat() / srcZ / refUp.fullW, FH.toFloat() / srcZ / refUp.fullH))
+        dispatch(fqw, fqh)
 
         // Demozaik, renk, ton
         val ccm = refRes.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { t ->
@@ -956,32 +1124,43 @@ class HdrProcessor(private val context: Context) {
         val prof = info.profile
         val isNight = (job as? NightJob)?.night == true
         val exps = floatArrayOf(LTM_SHORT, 1f, if (isNight) prof.ltmLongNight else prof.ltmLong)
-        val gainMap = localToneMap(clean, qw, qh, cfa, ccm, gain, exps)
+        val gainMap = localToneMap(clean, fqw, fqh, cfa, ccm, gain, exps)
             ?: Triple(constTexture(1f), 1, 1).also { if (job.note == null) job.note = "yerel ton eşleme atlandı" }
         val tLtmEnd = SystemClock.elapsedRealtime()
 
-        val rgb = newTexture(W, H, GLES30.GL_RGBA8)
+        val rgb = newTexture(FW, FH, GLES30.GL_RGBA8)
         use("demosaic")
         bindSsbo(3, clean); bindImage(0, rgb, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA8)
         bindSampler(0, gainMap.first)
-        u2i("uSize", W, H); u4i("uCfa", cfa); uMat3RowMajor("uCcm", ccm); u1f("uGain", gain)
+        u2i("uSize", FW, FH); u4i("uCfa", cfa); uMat3RowMajor("uCcm", ccm); u1f("uGain", gain)
         u1f("uShoulder", SHOULDER); u1f("uContrast", prof.contrast); u1f("uSat", prof.saturation)
         u2i("uGainSize", gainMap.second, gainMap.third)
-        dispatch(W, H)
+        dispatch(FW, FH)
         deleteBuffer(clean)
         deleteTexture(gainMap.first)
         glCheck("demozaik")
 
-        // Lens bozulması + keskinleştir + döndür
+        // Lens bozulması + yakınlaştırma + keskinleştir + döndür
+        // Çıktı: 2x çekimde orta bölge tam RAW boyutunda; normalde bitirilen görüntünün boyutu
+        val VW = if (zoomed) refUp.fullW else FW
+        val VH = if (zoomed) refUp.fullH else FH
         val rot = job.rotation
-        val ow = if (rot == 90 || rot == 270) H else W
-        val oh = if (rot == 90 || rot == 270) W else H
-        val dist = if (prof.correctDistortion) Distortion.forFrame(info, refRes, W, H, DISTORT_MIN_SCALE) else null
+        val ow = if (rot == 90 || rot == 270) VH else VW
+        val oh = if (rot == 90 || rot == 270) VW else VH
+        val dist = if (prof.correctDistortion) Distortion.forFrame(info, refRes, refUp.fullW, refUp.fullH, DISTORT_MIN_SCALE) else null
         if (dist != null) job.distortionFixed = true
+        val viewOx = if (zoomed) zr[0] else 0
+        val viewOy = if (zoomed) zr[1] else 0
+        val viewZ = if (zoomed) 2 else 1
+        val exact = dist == null && viewOx == srcOx && viewOy == srcOy && viewZ == srcZ && VW == FW && VH == FH
         val out = newBuffer(ow.toLong() * oh * 4)
         use("output")
         bindImage(0, rgb, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8); bindSsbo(5, out)
-        u2i("uSrcSize", W, H); u2i("uOutSize", ow, oh); u1i("uRot", rot); u1f("uSharp", prof.sharpen)
+        u2i("uSrcSize", FW, FH); u2i("uOutSize", ow, oh); u2i("uVirtSize", VW, VH)
+        u1i("uRot", rot); u1f("uSharp", prof.sharpen * if (zoomed) ZOOM_SHARPEN else 1f)
+        u1i("uExact", if (exact) 1 else 0)
+        GLES20.glUniform3f(loc("uView"), viewOx.toFloat(), viewOy.toFloat(), viewZ.toFloat())
+        GLES20.glUniform3f(loc("uSrcMap"), srcOx.toFloat(), srcOy.toFloat(), srcZ.toFloat())
         u1i("uDistort", if (dist != null) 1 else 0)
         if (dist != null) {
             u4f("uK", floatArrayOf(dist.k[0], dist.k[1], dist.k[2], dist.scale))
@@ -995,6 +1174,77 @@ class HdrProcessor(private val context: Context) {
         val tEnd = SystemClock.elapsedRealtime()
         Log.i(TAG, "${job.label} $n kare: birleştirme ${tMerge - tUp} ms, gürültü azaltma ${tDnEnd - tDn} ms, ton eşleme ${tLtmEnd - tLtm} ms, bitirme ${tEnd - tMerge} ms")
         return HdrOutput(bmp, dng, W, H, n)
+    }
+
+    /**
+     * Süper çözünürlük: karo kaydırmalarına (x, y, güven, -) el titremesi modeli (afin: öteleme + küçük
+     * dönme/ölçek/eğilme) oturtur. Modelden [SR_FIT_KEEP]'ten çok sapan ya da güvensiz (dokusuz, tek yönlü
+     * dokulu) karoların kaydırması modelinkiyle değiştirilir: tekrarlayan desenlerde (çizgili kumaş, pencere
+     * dizisi) karo eşleştirmesi bir periyot kayabilir, model kaymaz. Gerçekten hareket eden nesnede model
+     * yanlış olur; o zaman birleştirmedeki sağlamlık denetimi o kareyi orada dışarıda bırakır.
+     * Model oturmazsa (çok az güvenilir karo) kaydırmalar olduğu gibi kalır ve false döner.
+     */
+    private fun fitFlow(fl: FloatArray, tw: Int, th: Int, tile: Int): Boolean {
+        val n = tw * th
+        val px = FloatArray(n); val py = FloatArray(n)
+        var mxs = 0.0; var mys = 0.0
+        for (i in 0 until n) {
+            px[i] = (i % tw) * tile + tile / 2f - 0.5f; py[i] = (i / tw) * tile + tile / 2f - 0.5f
+            mxs += px[i]; mys += py[i]
+        }
+        mxs /= n; mys /= n
+        var sc = 0.0
+        for (i in 0 until n) sc += (px[i] - mxs) * (px[i] - mxs)
+        sc = kotlin.math.sqrt(sc / n).coerceAtLeast(1.0)
+        val u = DoubleArray(n) { (px[it] - mxs) / sc }
+        val v = DoubleArray(n) { (py[it] - mys) / sc }
+        val w = BooleanArray(n) { fl[it * 4 + 2] > SR_MIN_CONF }
+        val ax = DoubleArray(3); val ay = DoubleArray(3)
+        for (thr in doubleArrayOf(4.0, 1.0, 0.5, 0.25, 0.25)) {
+            if (w.count { it } < 12) return false
+            // Ağırlıklı en küçük kareler: [1 u v] · a = f
+            val m = DoubleArray(9); val bx = DoubleArray(3); val by = DoubleArray(3)
+            for (i in 0 until n) {
+                if (!w[i]) continue
+                val r = doubleArrayOf(1.0, u[i], v[i])
+                for (a in 0..2) {
+                    for (b in 0..2) m[a * 3 + b] += r[a] * r[b]
+                    bx[a] += r[a] * fl[i * 4]; by[a] += r[a] * fl[i * 4 + 1]
+                }
+            }
+            if (!solve3(m, bx, ax) || !solve3(m, by, ay)) return false
+            for (i in 0 until n) {
+                val ex = ax[0] + ax[1] * u[i] + ax[2] * v[i] - fl[i * 4]
+                val ey = ay[0] + ay[1] * u[i] + ay[2] * v[i] - fl[i * 4 + 1]
+                w[i] = fl[i * 4 + 2] > SR_MIN_CONF && ex * ex + ey * ey < thr * thr
+            }
+        }
+        if (w.count { it } < 12) return false
+        var replaced = 0
+        for (i in 0 until n) {
+            val mx = (ax[0] + ax[1] * u[i] + ax[2] * v[i]).toFloat()
+            val my = (ay[0] + ay[1] * u[i] + ay[2] * v[i]).toFloat()
+            val dx = fl[i * 4] - mx; val dy = fl[i * 4 + 1] - my
+            if (fl[i * 4 + 2] <= SR_MIN_CONF || dx * dx + dy * dy > SR_FIT_KEEP * SR_FIT_KEEP) {
+                fl[i * 4] = mx; fl[i * 4 + 1] = my; replaced++
+            }
+        }
+        Log.i(TAG, String.format(Locale.US, "El titremesi modeli: öteleme (%.2f, %.2f) gri px, %d/%d karo uyumlu, %d karo modelden",
+            ax[0], ay[0], w.count { it }, n, replaced))
+        return true
+    }
+
+    /** 3x3 doğrusal sistem (Cramer). Tekilse false. */
+    private fun solve3(m: DoubleArray, b: DoubleArray, x: DoubleArray): Boolean {
+        fun det(a: DoubleArray) = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6])
+        val d = det(m)
+        if (kotlin.math.abs(d) < 1e-9) return false
+        for (c in 0..2) {
+            val t = m.copyOf()
+            for (r in 0..2) t[r * 3 + c] = b[r]
+            x[c] = det(t) / d
+        }
+        return true
     }
 
     /**

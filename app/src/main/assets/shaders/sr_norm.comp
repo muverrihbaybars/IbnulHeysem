@@ -1,0 +1,18 @@
+// Süper çözünürlük (v0.7): kanal ağırlıklarına bölüp normal birleştirmenin biçimine çevirir
+// (acc / wsum = değer; wsum = etkin kare sayısı, gürültü azaltma bunu kullanır). Dar çekirdekte her kare
+// çıktı noktasına ~1-2 örnekle katıldığı için etkin sayı kare ağırlıkları toplamından azdır (uEff).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) buffer Acc { vec4 acc[]; };
+layout(std430, binding = 4) buffer Wsum { float wsum[]; };
+layout(std430, binding = 6) readonly buffer Wch { vec4 wch[]; };
+uniform ivec2 uSize;
+uniform float uEff;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    int i = p.y * uSize.x + p.x;
+    float n = wsum[i] * uEff;
+    acc[i] = acc[i] / max(wch[i], vec4(1.0e-8)) * n;
+    wsum[i] = n;
+}

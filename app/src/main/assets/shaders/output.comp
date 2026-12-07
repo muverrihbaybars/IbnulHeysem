@@ -1,17 +1,25 @@
-// Lens bozulma düzeltmesi (isteğe bağlı), keskinleştirme (bulanıklık maskesi) ve döndürme;
-// RGBA8 olarak SSBO'ya yazar.
+// Lens bozulma düzeltmesi (isteğe bağlı), yakınlaştırma (2x), keskinleştirme (bulanıklık maskesi) ve
+// döndürme; RGBA8 olarak SSBO'ya yazar.
+// Koordinatlar: "tam sensör" = RAW karenin piksel koordinatı (piksel merkezleri tam sayılarda).
+// Çıktı pikseli (döndürmeden önce) s → tam sensörde P = uView.xy + (s + 0.5) / uView.z - 0.5.
+// Girdi görüntüsünün (src) pikseli j → tam sensörde uSrcMap.xy + (j + 0.5) / uSrcMap.z - 0.5.
+// (Normal: ikisi de (0, 0, 1); 2x süper çözünürlük: ikisi de (orta bölge, 2); 2x kırpma: src (kırpma, 1).)
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(rgba8, binding = 0) readonly uniform highp image2D src;
 layout(std430, binding = 5) writeonly buffer Out { uint outPix[]; };
 uniform ivec2 uSrcSize;
-uniform ivec2 uOutSize;
-uniform int uRot;       // saat yönünde 0/90/180/270
+uniform ivec2 uOutSize;  // döndürülmüş çıktı boyutu
+uniform ivec2 uVirtSize; // döndürmeden önceki çıktı boyutu
+uniform int uRot;        // saat yönünde 0/90/180/270
 uniform float uSharp;
+uniform int uExact;      // 1: çıktı pikseli = girdi pikseli (eşleme ve bozulma yok)
+uniform vec3 uView;
+uniform vec3 uSrcMap;
 // Bozulma (Camera2 LENS_DISTORTION): uK = (k1, k2, k3, ölçek), uP = (k4, k5)
 uniform int uDistort;
 uniform vec4 uK;
 uniform vec2 uP;
-uniform vec2 uCenter;   // optik merkez (piksel)
+uniform vec2 uCenter;   // optik merkez (tam sensör pikseli)
 uniform vec2 uNormInv;  // 1 / normalleştirme yarıçapı
 
 vec3 L(ivec2 s) { return imageLoad(src, clamp(s, ivec2(0), uSrcSize - 1)).rgb; }
@@ -26,7 +34,7 @@ vec3 B(vec2 p) {
     return mix(a, b, t.y);
 }
 
-// Düzeltilmiş görüntüdeki nokta → girdideki nokta
+// Düzeltilmiş görüntüdeki nokta → girdideki nokta (tam sensör koordinatında)
 vec2 undistort(vec2 p) {
     vec2 xi = (p - uCenter) * uNormInv * uK.w;
     float r2 = dot(xi, xi);
@@ -36,27 +44,37 @@ vec2 undistort(vec2 p) {
     return xc / uNormInv + uCenter;
 }
 
+// Çıktı pikseli (döndürmeden önce) → girdi pikseli
+vec2 srcOf(vec2 s) {
+    vec2 P = uView.xy + (s + 0.5) / uView.z - 0.5;
+    if (uDistort == 1) P = undistort(P);
+    return (P - uSrcMap.xy + 0.5) * uSrcMap.z - 0.5;
+}
+
 void main() {
     ivec2 o = ivec2(gl_GlobalInvocationID.xy);
     if (o.x >= uOutSize.x || o.y >= uOutSize.y) return;
     ivec2 s;
-    if (uRot == 90) s = ivec2(o.y, uSrcSize.y - 1 - o.x);
-    else if (uRot == 180) s = ivec2(uSrcSize.x - 1 - o.x, uSrcSize.y - 1 - o.y);
-    else if (uRot == 270) s = ivec2(uSrcSize.x - 1 - o.y, o.x);
+    if (uRot == 90) s = ivec2(o.y, uVirtSize.y - 1 - o.x);
+    else if (uRot == 180) s = ivec2(uVirtSize.x - 1 - o.x, uVirtSize.y - 1 - o.y);
+    else if (uRot == 270) s = ivec2(uVirtSize.x - 1 - o.y, o.x);
     else s = o;
     vec3 c;
     vec3 blur;
-    if (uDistort == 0) {
+    if (uExact == 1) {
         c = L(s);
         blur = (4.0 * c
             + 2.0 * (L(s + ivec2(1, 0)) + L(s - ivec2(1, 0)) + L(s + ivec2(0, 1)) + L(s - ivec2(0, 1)))
-            + L(s + ivec2(1, 1)) + L(s + ivec2(-1, 1)) + L(s + ivec2(1, -1)) + L(s + ivec2(-1, -1))) / 16.0;
+            + L(s + ivec2(1, 1)) + L(s + ivec2(-1, 1)) + L(s + ivec2(1, -1)) + L(s - ivec2(1, 1))) / 16.0;
     } else {
-        // Komşular girdide yerel eksenler boyunca (1 piksel adım) örneklenir; bozulma yavaş değiştiği
-        // için eksenler yaklaşık olarak yalnız ölçeklenir.
-        vec2 p = undistort(vec2(s));
-        vec2 dx = undistort(vec2(s) + vec2(1.0, 0.0)) - p;
-        vec2 dy = undistort(vec2(s) + vec2(0.0, 1.0)) - p;
+        // Komşular girdide yerel eksenler boyunca örneklenir; bozulma yavaş değiştiği için eksenler
+        // yaklaşık olarak yalnız ölçeklenir. Büyütmede (eksen < 1 girdi pikseli) adım 1 girdi pikseline
+        // çıkarılır: keskinleştirme girdinin kendi ölçeğinde çalışsın.
+        vec2 p = srcOf(vec2(s));
+        vec2 dx = srcOf(vec2(s) + vec2(1.0, 0.0)) - p;
+        vec2 dy = srcOf(vec2(s) + vec2(0.0, 1.0)) - p;
+        dx *= max(1.0, 1.0 / max(length(dx), 1.0e-6));
+        dy *= max(1.0, 1.0 / max(length(dy), 1.0e-6));
         c = B(p);
         blur = (4.0 * c
             + 2.0 * (B(p + dx) + B(p - dx) + B(p + dy) + B(p - dy))
