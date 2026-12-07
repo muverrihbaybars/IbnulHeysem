@@ -8,6 +8,7 @@ uniform ivec2 uSize;    // gri boyut
 uniform ivec4 uCfa;     // 2x2 konumdaki rengin sırası (0 R, 1 G_çift, 2 G_tek, 3 B)
 uniform vec4 uWb;       // renk sırasıyla beyaz denge kazancı
 uniform vec2 uMapSize;  // gölgeleme haritası boyutu
+uniform float uClip;    // ham verinin kırpılma düzeyi (1; koyu kareyle kurtarılmışsa pozlama oranı)
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -22,6 +23,6 @@ void main() {
     // Yanmış bölgeler pembe olmasın: kırpılmaya yakın piksellerde kanalları en düşük kırpma düzeyine çek
     float clip = min(min(gain.x, gain.y), min(gain.z, gain.w));
     float m = max(max(v.x, v.y), max(v.z, v.w));
-    o = mix(o, min(o, vec4(clip)), smoothstep(0.85, 0.98, m));
+    o = mix(o, min(o, vec4(clip * uClip)), smoothstep(0.85 * uClip, 0.98 * uClip, m));
     acc[i] = o;
 }

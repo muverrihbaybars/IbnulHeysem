@@ -1,0 +1,47 @@
+// Yerel ton eşleme, 3. adım: Laplace piramidinde pozlama birleştirme (Mertens), kabadan inceye.
+// R_l = yukarı(R_l+1) + Σ W_l · (G_l − yukarı(G_l+1)). En ince katmanda sonuç bir kazanç haritasına
+// çevrilir: kazanç = T⁻¹(birleşik) / doğrusal parlaklık. Demozaik bu kazancı doğrusal renge uygular.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform highp sampler2D Gl;   // bu katman pozlamaları (+ a: doğrusal parlaklık)
+layout(binding = 1) uniform highp sampler2D Gc;   // bir kaba katman pozlamaları
+layout(binding = 2) uniform highp sampler2D Wl;   // bu katman ağırlıkları
+layout(binding = 3) uniform highp sampler2D Rc;   // bir kaba katman sonucu (r32f)
+layout(r32f, binding = 0) writeonly uniform highp image2D outR;
+uniform ivec2 uSize;
+uniform ivec2 uCSize;    // kaba katman boyutu
+uniform int uTop;        // en kaba katman: yalnız ağırlıklı toplam
+uniform int uFinal;      // en ince katman: kazanç haritası yaz
+uniform vec3 uExp;
+uniform float uShoulder;
+uniform float uStrength; // 0: ton eşleme yok, 1: tam
+
+vec4 upFetch(highp sampler2D s, ivec2 p) {
+    vec2 c = (vec2(p) + 0.5) * 0.5 - 0.5;
+    vec2 f = floor(c);
+    vec2 t = c - f;
+    ivec2 i = ivec2(f);
+    ivec2 m = uCSize - 1;
+    vec4 a = texelFetch(s, clamp(i, ivec2(0), m), 0);
+    vec4 b = texelFetch(s, clamp(i + ivec2(1, 0), ivec2(0), m), 0);
+    vec4 c2 = texelFetch(s, clamp(i + ivec2(0, 1), ivec2(0), m), 0);
+    vec4 d = texelFetch(s, clamp(i + ivec2(1, 1), ivec2(0), m), 0);
+    return mix(mix(a, b, t.x), mix(c2, d, t.x), t.y);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    vec4 g = texelFetch(Gl, p, 0);
+    vec3 w = texelFetch(Wl, p, 0).rgb;
+    float r;
+    if (uTop == 1) r = dot(w, g.rgb);
+    else r = upFetch(Rc, p).r + dot(w, g.rgb - upFetch(Gc, p).rgb);
+    if (uFinal == 1) {
+        float ym = g.a;
+        float yf = tcurveInv(encInv(clamp(r, 0.0, 0.995)), uShoulder);
+        float k = ym > 1.0e-5 ? yf / ym : 1.0;
+        k = clamp(k, uExp.x, uExp.z);
+        r = exp(log(k) * uStrength);
+    }
+    imageStore(outR, p, vec4(r, 0.0, 0.0, 0.0));
+}

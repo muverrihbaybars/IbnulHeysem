@@ -1,0 +1,36 @@
+// Parlak bölge kurtarma (v0.4): birleştirilmiş görüntüde kırpılmaya yakın kanalları, hizalanmış koyu
+// karenin (ör. -2 EV) pozlamaya göre ölçeklenmiş değeriyle tamamlar. Kırpılmış bir kanalın gerçek
+// değeri en az ölçülen kadardır; bu yüzden max(birleştirilmiş, koyu) alınır: koyu karedeki gürültü ya da
+// küçük kayma parlak bölgeyi karartamaz, yalnız kırpılan bilgi geri gelir.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };
+layout(std430, binding = 2) readonly buffer Align { ivec2 align[]; };
+layout(std430, binding = 3) buffer Acc { vec4 acc[]; };
+layout(std430, binding = 4) readonly buffer Wsum { float wsum[]; };
+uniform ivec2 uSize;     // gri boyut
+uniform int uStride;
+uniform vec4 uBlack;
+uniform float uInvRange;
+uniform float uExpScale; // referans / koyu kare pozlama oranı (ör. 4)
+uniform ivec2 uTiles;
+uniform int uTile;
+uniform float uNorm;     // birikim çarpanı (Wiener: 1 / kare sayısı)
+uniform vec2 uClip;      // bu aralıkta birleştirilmiş değerden koyu kareye geçilir (beyaz = 1)
+
+float rawAt(int x, int y) { int i = y * uStride + x; uint w = raw[i >> 1]; return rawPx(i, w); }
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    ivec2 t = min(p / uTile, uTiles - 1);
+    ivec2 q = p + align[t.y * uTiles.x + t.x];
+    if (q.x < 0 || q.y < 0 || q.x >= uSize.x || q.y >= uSize.y) return;
+    int x = q.x * 2, y = q.y * 2;
+    vec4 d = (vec4(rawAt(x, y), rawAt(x + 1, y), rawAt(x, y + 1), rawAt(x + 1, y + 1)) - uBlack) * (uInvRange * uExpScale);
+    int i = p.y * uSize.x + p.x;
+    float ws = max(wsum[i], 1.0e-6);
+    vec4 v = acc[i] * (uNorm / ws);
+    vec4 w = smoothstep(vec4(uClip.x), vec4(uClip.y), v);
+    vec4 o = mix(v, max(v, d), w);
+    acc[i] = o * (ws / uNorm);
+}

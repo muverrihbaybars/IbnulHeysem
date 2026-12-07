@@ -1,0 +1,27 @@
+// Yerel ton eşleme, 2. adım: Gauss piramidinde bir alt katman (5x5 binom süzgeç, yarım boyut).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform highp sampler2D srcG;
+layout(binding = 1) uniform highp sampler2D srcW;
+layout(rgba16f, binding = 0) writeonly uniform highp image2D dstG;
+layout(rgba16f, binding = 1) writeonly uniform highp image2D dstW;
+uniform ivec2 uDstSize;
+uniform ivec2 uSrcSize;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uDstSize.x || p.y >= uDstSize.y) return;
+    vec4 k = vec4(1.0, 4.0, 6.0, 4.0);
+    vec4 sg = vec4(0.0), sw = vec4(0.0);
+    for (int dy = -2; dy <= 2; dy++) {
+        float ky = dy == 2 ? 1.0 : k[dy + 2];
+        for (int dx = -2; dx <= 2; dx++) {
+            float kx = dx == 2 ? 1.0 : k[dx + 2];
+            ivec2 q = clamp(2 * p + ivec2(dx, dy), ivec2(0), uSrcSize - 1);
+            float w = kx * ky;
+            sg += w * texelFetch(srcG, q, 0);
+            sw += w * texelFetch(srcW, q, 0);
+        }
+    }
+    imageStore(dstG, p, sg / 256.0);
+    imageStore(dstW, p, sw / 256.0);
+}

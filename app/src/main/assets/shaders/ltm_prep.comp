@@ -1,0 +1,35 @@
+// Yerel ton eşleme (v0.4), 1. adım: sentetik pozlamalar. Her 2x2 Bayer bloğundan doğrusal parlaklık
+// (renk matrisi ve pozlama kazancıyla) hesaplanır; üç sanal pozlama (kısa, normal, uzun) ton eğrisi ve
+// sRGB'den geçirilir. Ağırlık: Mertens "iyi pozlanmışlık" (0,5'e yakın değer yüksek ağırlık).
+// G = (kısa, normal, uzun, doğrusal parlaklık), W = normalleştirilmiş ağırlıklar.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 3) readonly buffer Acc { vec4 acc[]; };
+layout(rgba16f, binding = 0) writeonly uniform highp image2D outG;
+layout(rgba16f, binding = 1) writeonly uniform highp image2D outW;
+uniform ivec2 uSize;     // gri boyut
+uniform ivec4 uCfa;
+uniform mat3 uCcm;
+uniform float uGain;
+uniform vec3 uExp;       // sanal pozlama çarpanları
+uniform float uShoulder;
+uniform float uSigma;    // iyi pozlanmışlık genişliği
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+    vec4 v = acc[p.y * uSize.x + p.x];
+    vec3 cam = vec3(0.0);
+    for (int k = 0; k < 4; k++) {
+        int c = uCfa[k];
+        if (c == 0) cam.r += v[k];
+        else if (c == 3) cam.b += v[k];
+        else cam.g += 0.5 * v[k];
+    }
+    float y = max(dot(uCcm * cam, vec3(0.2126, 0.7152, 0.0722)) * uGain, 0.0);
+    vec3 e = vec3(enc(tcurve(y * uExp.x, uShoulder)), enc(tcurve(y * uExp.y, uShoulder)), enc(tcurve(y * uExp.z, uShoulder)));
+    vec3 d = e - 0.5;
+    vec3 w = exp(-d * d / (2.0 * uSigma * uSigma)) + 1.0e-6;
+    w /= (w.x + w.y + w.z);
+    imageStore(outG, p, vec4(e, y));
+    imageStore(outW, p, vec4(w, 0.0));
+}

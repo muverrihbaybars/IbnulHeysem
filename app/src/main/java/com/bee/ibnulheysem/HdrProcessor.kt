@@ -47,7 +47,10 @@ abstract class Shot(
     abstract fun releaseImages()
 }
 
-/** Bir HDR+ çekimi. Son kare referanstır. */
+/**
+ * Bir HDR+ çekimi. Son kare referanstır. Sahnede kırpılan parlak bölge varsa kamera ayrıca bir
+ * koyu kare ([darkExpected]) çeker; o kare [offerDark] ile gelir.
+ */
 class HdrJob(
     val frames: List<RawFrame>,
     info: CameraInfo,
@@ -61,6 +64,34 @@ class HdrJob(
     private var released = false
     override val label get() = "HDR+"
 
+    // Koyu kare (parlak bölge kurtarma)
+    @Volatile var darkExpected = false
+    @Volatile var darkFailed = false
+    /** Koyu kare birleştirmeye girdi. */
+    @Volatile var darkUsed = false
+    private val darkQueue = java.util.concurrent.LinkedBlockingQueue<RawFrame>()
+    private var darkClosed = false
+
+    /** Kamera iş parçacığından: koyu kareyi işlemciye verir. İş kapandıysa false (görüntüyü çağıran kapatır). */
+    fun offerDark(f: RawFrame): Boolean = synchronized(lock) { if (darkClosed) false else darkQueue.offer(f) }
+
+    /** GPU iş parçacığından: koyu kareyi en çok [timeoutMs] bekler. */
+    fun awaitDark(timeoutMs: Long): RawFrame? {
+        val end = SystemClock.elapsedRealtime() + timeoutMs
+        while (!darkFailed && !synchronized(lock) { darkClosed }) {
+            val left = end - SystemClock.elapsedRealtime()
+            if (left <= 0) return null
+            darkQueue.poll(minOf(left, 50L), java.util.concurrent.TimeUnit.MILLISECONDS)?.let { return it }
+        }
+        return darkQueue.poll()
+    }
+
+    /** Koyu kare kabulünü kapatır, bekleyeni bırakır. */
+    fun closeDark() {
+        synchronized(lock) { darkClosed = true }
+        while (true) { val f = darkQueue.poll() ?: break; try { f.image.close() } catch (_: Exception) {} }
+    }
+
     /** Görüntü verisini kilit altında kullanır. Görüntüler zaten bırakıldıysa false döner. */
     fun <T> withImages(block: () -> T): T? = synchronized(lock) { if (released) null else block() }
 
@@ -69,6 +100,12 @@ class HdrJob(
             frames.forEach { try { it.image.close() } catch (_: Exception) {} }
             released = true
         }
+    }
+
+    /** Kamera kapanırken: halka kareleri ve koyu kare. */
+    fun releaseAll() {
+        releaseImages()
+        closeDark()
     }
 }
 
@@ -163,9 +200,27 @@ class HdrProcessor(private val context: Context) {
         const val HOT_RATIO = 1.5f
         const val HOT_FLOOR = 0.004f
 
+        // Parlak bölge kurtarma (v0.4): birleştirilmiş değer bu aralıkta (beyaz = 1) koyu kareye geçer
+        const val HDR_CLIP_LO = 0.85f
+        const val HDR_CLIP_HI = 0.97f
+        /** Koyu kare en çok bu kadar beklenir; gelmezse onsuz devam edilir. */
+        const val DARK_TIMEOUT_MS = 1500L
+
+        // Yerel ton eşleme (v0.4): üç sanal pozlamanın Laplace piramidinde birleştirilmesi (Mertens).
+        // Kısa pozlama parlak bölgeleri, uzun pozlama gölgeleri taşır; orta tonlar az değişir.
+        const val LTM_SHORT = 0.25f        // kısa pozlama çarpanı (-2 EV; 1/8'de pencere grileşti, kenarda hale arttı)
+        const val LTM_LONG = 4f            // uzun pozlama çarpanı (gölgeler en çok +2 EV)
+        const val LTM_LONG_NIGHT = 2f      // gece: gölgedeki gürültü fazla açılmasın
+        const val LTM_SIGMA = 0.2f         // iyi pozlanmışlık genişliği
+        const val LTM_STRENGTH = 1f        // 0: kapalı, 1: tam
+        const val LTM_LEVELS = 6           // piramit katmanı (en kaba ~1/32; fazlası pencere kenarında hale)
+        const val SATURATION = 1.1f        // gölgeler açılınca soluklaşan renge hafif destek
+
         private val NIGHT_SHADERS = setOf("clear", "wiener", "sharp")
+        /** Derlenemezse yalnız ilgili özellik kapanır (çekim yine çalışır). */
+        private val OPTIONAL_SHADERS = NIGHT_SHADERS + setOf("hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
-            "dng", "hotpix", "prep", "demosaic", "output")
+            "dng", "hotpix", "prep", "demosaic", "output", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
 
         // Sensör renk düzeni → 2x2 konumdaki rengin sırası (0 R, 1 G_çift, 2 G_tek, 3 B)
         fun cfaColors(arrangement: Int): IntArray = when (arrangement) {
@@ -227,6 +282,7 @@ class HdrProcessor(private val context: Context) {
             } catch (t: Throwable) {
                 Log.e(TAG, "HDR+ işleme hatası", t)
                 job.releaseImages()
+                (job as? HdrJob)?.closeDark()
                 if (!uploaded) cb.onUploaded(job)
                 cb.onDone(job, null, t)
             } finally {
@@ -302,7 +358,7 @@ class HdrProcessor(private val context: Context) {
             appendLine("GPU: $gpuInfo, SSBO maks ${maxSsbo / 1048576} MB")
             errors.forEach { (k, v) -> appendLine(); appendLine("== $k"); appendLine(v) }
         }
-        val core = errors.keys.filter { it !in NIGHT_SHADERS }
+        val core = errors.keys.filter { it !in OPTIONAL_SHADERS }
         if (errors.keys.any { it in NIGHT_SHADERS }) {
             nightError = "Gece modu shader'ı derlenemedi (${errors.keys.filter { it in NIGHT_SHADERS }.joinToString()})"
         }
@@ -470,9 +526,30 @@ class HdrProcessor(private val context: Context) {
         try {
             val ups = job.withImages { job.frames.map { upload(job.info, it) } } ?: throw IllegalStateException("Kamera kapandı")
             job.releaseImages()
+            // Koyu kare: halka kareler kopyalanırken genelde gelmiş olur
+            var dark: Up? = null
+            if (job.darkExpected && "hdr_dark" in programs) {
+                val t0 = SystemClock.elapsedRealtime()
+                val f = job.awaitDark(DARK_TIMEOUT_MS)
+                if (f != null) {
+                    try {
+                        clearGlErrors()
+                        dark = upload(job.info, f)
+                    } catch (e: GpuOomException) {
+                        clearGlErrors()
+                        job.note = "koyu kare için GPU belleği yetmedi"
+                    } finally {
+                        try { f.image.close() } catch (_: Exception) {}
+                    }
+                } else {
+                    job.note = if (job.darkFailed) "koyu kare çekilemedi" else "koyu kare gecikti"
+                }
+                Log.i(TAG, "HDR+: koyu kare ${if (dark != null) "alındı" else "yok"}, bekleme ${SystemClock.elapsedRealtime() - t0} ms")
+            }
+            job.closeDark()
             onUploaded()
             return process(job, ups.last(), ups.dropLast(1), next = { null }, onStreamEnd = {},
-                wiener = false, extraGain = 2f.pow(-job.evBiasStops))
+                wiener = false, extraGain = 2f.pow(-job.evBiasStops), dark = dark)
         } finally {
             freeAll()
         }
@@ -628,7 +705,7 @@ class HdrProcessor(private val context: Context) {
      * Birleştirme sırasında GPU belleği biterse hata verilmez: o ana kadar birleştirilen karelerle devam edilir.
      */
     private fun process(job: Shot, refUp: Up, initial: List<Up>, next: () -> Up?, onStreamEnd: () -> Unit,
-                        wiener: Boolean, extraGain: Float): HdrOutput {
+                        wiener: Boolean, extraGain: Float, dark: Up? = null): HdrOutput {
         val tUp = SystemClock.elapsedRealtime()
         val W = refUp.w
         val H = refUp.h
@@ -775,6 +852,33 @@ class HdrProcessor(private val context: Context) {
         job.mergedCount = n
         // Bitirmede birleştirilmiş toplam bu katsayıyla çarpılır (Wiener: kare sayısına böl)
         val norm = if (wiener) 1f / n else 1f
+
+        // Parlak bölge kurtarma: koyu kareyi referansa hizala, kırpılmış kanalları ondan tamamla
+        var clipLevel = 1f
+        if (dark != null) {
+            try {
+                val ratio = (refMeta.exposure / dark.meta.exposure).toFloat()
+                pyramid(dark, gAlt)
+                align()
+                val m = dark.meta
+                use("hdr_dark")
+                bindSsbo(0, dark.buf); bindSsbo(2, aligns[0]); bindSsbo(3, acc); bindSsbo(4, wsum)
+                u2i("uSize", qw, qh); u1i("uStride", dark.stride); u4f("uBlack", m.black); u1f("uInvRange", 1f / m.range)
+                u1f("uExpScale", ratio); u2i("uTiles", tiles[0][0], tiles[0][1]); u1i("uTile", TILE[0])
+                u1f("uNorm", norm); u2f("uClip", HDR_CLIP_LO, HDR_CLIP_HI)
+                dispatch(qw, qh)
+                GLES20.glFinish()
+                if (oomPending("koyu kare")) {
+                    job.note = "koyu kare için GPU belleği yetmedi"
+                } else {
+                    clipLevel = ratio.coerceAtLeast(1f)
+                    (job as? HdrJob)?.darkUsed = true
+                    Log.i(TAG, "HDR+: koyu kare birleştirildi, pozlama oranı ${"%.2f".format(Locale.US, ratio)}")
+                }
+            } finally {
+                deleteBuffer(dark.buf)
+            }
+        }
         val tMerge = SystemClock.elapsedRealtime()
 
         // Birleştirilmiş DNG (isteğe bağlı)
@@ -807,6 +911,7 @@ class HdrProcessor(private val context: Context) {
         use("prep")
         bindSampler(0, shading.first); bindSsbo(3, clean)
         u2i("uSize", qw, qh); u4i("uCfa", cfa); u4f("uWb", wb); u2f("uMapSize", shading.second.toFloat(), shading.third.toFloat())
+        u1f("uClip", clipLevel)
         dispatch(qw, qh)
 
         // Demozaik, renk, ton
@@ -815,13 +920,24 @@ class HdrProcessor(private val context: Context) {
         } ?: floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
         val boost = (refRes.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100) / 100f
         val gain = boost * extraGain * BASE_GAIN
+
+        // Yerel ton eşleme: yarım çözünürlüklü kazanç haritası (olmazsa 1x1, değer 1)
+        val tLtm = SystemClock.elapsedRealtime()
+        val exps = floatArrayOf(LTM_SHORT, 1f, if (wiener) LTM_LONG_NIGHT else LTM_LONG)
+        val gainMap = localToneMap(clean, qw, qh, cfa, ccm, gain, exps)
+            ?: Triple(constTexture(1f), 1, 1).also { if (job.note == null) job.note = "yerel ton eşleme atlandı" }
+        val tLtmEnd = SystemClock.elapsedRealtime()
+
         val rgb = newTexture(W, H, GLES30.GL_RGBA8)
         use("demosaic")
         bindSsbo(3, clean); bindImage(0, rgb, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA8)
+        bindSampler(0, gainMap.first)
         u2i("uSize", W, H); u4i("uCfa", cfa); uMat3RowMajor("uCcm", ccm); u1f("uGain", gain)
-        u1f("uShoulder", SHOULDER); u1f("uContrast", CONTRAST)
+        u1f("uShoulder", SHOULDER); u1f("uContrast", CONTRAST); u1f("uSat", SATURATION)
+        u2i("uGainSize", gainMap.second, gainMap.third)
         dispatch(W, H)
         deleteBuffer(clean)
+        deleteTexture(gainMap.first)
         glCheck("demozaik")
 
         // Keskinleştir + döndür
@@ -837,8 +953,92 @@ class HdrProcessor(private val context: Context) {
         val bmp = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
         mapBuffer(out, ow * oh * 4) { bmp.copyPixelsFromBuffer(it) }
         val tEnd = SystemClock.elapsedRealtime()
-        Log.i(TAG, "${job.label} $n kare: birleştirme ${tMerge - tUp} ms, bitirme ${tEnd - tMerge} ms")
+        Log.i(TAG, "${job.label} $n kare: birleştirme ${tMerge - tUp} ms, ton eşleme ${tLtmEnd - tLtm} ms, bitirme ${tEnd - tMerge} ms")
         return HdrOutput(bmp, dng, W, H, n)
+    }
+
+    /**
+     * Yerel ton eşleme (sentetik pozlama birleştirme). [clean]: gölgeleme ve beyaz dengesi uygulanmış
+     * Bayer verisi. Dönen: (r32f kazanç dokusu, genişlik, yükseklik); shader yoksa ya da GPU belleği
+     * yetmezse null (çekim ton eşlemesiz sürer).
+     */
+    private fun localToneMap(clean: Int, qw: Int, qh: Int, cfa: IntArray, ccm: FloatArray, gain: Float,
+                             exps: FloatArray): Triple<Int, Int, Int>? {
+        if (LTM_STRENGTH <= 0f || listOf("ltm_prep", "ltm_down", "ltm_up").any { it !in programs }) return null
+        val made = ArrayList<Int>()
+        var result: Int? = null
+        try {
+            clearGlErrors()
+            val lw = IntArray(LTM_LEVELS); val lh = IntArray(LTM_LEVELS)
+            lw[0] = qw; lh[0] = qh
+            var levels = 1
+            while (levels < LTM_LEVELS && lw[levels - 1] > 16 && lh[levels - 1] > 16) {
+                lw[levels] = (lw[levels - 1] + 1) / 2; lh[levels] = (lh[levels - 1] + 1) / 2; levels++
+            }
+            fun tex(w: Int, h: Int, f: Int) = newTexture(w, h, f).also { made.add(it) }
+            val g = IntArray(levels) { tex(lw[it], lh[it], GLES30.GL_RGBA16F) }
+            val wt = IntArray(levels) { tex(lw[it], lh[it], GLES30.GL_RGBA16F) }
+
+            use("ltm_prep")
+            bindSsbo(3, clean)
+            bindImage(0, g[0], GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+            bindImage(1, wt[0], GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+            u2i("uSize", qw, qh); u4i("uCfa", cfa); uMat3RowMajor("uCcm", ccm); u1f("uGain", gain)
+            GLES20.glUniform3f(loc("uExp"), exps[0], exps[1], exps[2])
+            u1f("uShoulder", SHOULDER); u1f("uSigma", LTM_SIGMA)
+            dispatch(qw, qh)
+
+            use("ltm_down")
+            for (l in 1 until levels) {
+                bindSampler(0, g[l - 1]); bindSampler(1, wt[l - 1])
+                bindImage(0, g[l], GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+                bindImage(1, wt[l], GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+                u2i("uDstSize", lw[l], lh[l]); u2i("uSrcSize", lw[l - 1], lh[l - 1])
+                dispatch(lw[l], lh[l])
+            }
+
+            // Kabadan inceye birleştirme; en ince katman kazanç haritası
+            val r = IntArray(levels)
+            use("ltm_up")
+            GLES20.glUniform3f(loc("uExp"), exps[0], exps[1], exps[2])
+            u1f("uShoulder", SHOULDER); u1f("uStrength", LTM_STRENGTH)
+            for (l in levels - 1 downTo 0) {
+                r[l] = tex(lw[l], lh[l], GLES30.GL_R32F)
+                val top = l == levels - 1
+                bindSampler(0, g[l]); bindSampler(2, wt[l])
+                bindSampler(1, if (top) g[l] else g[l + 1])
+                bindSampler(3, if (top) g[l] else r[l + 1]) // en üstte okunmaz; yazılan doku bağlanmasın
+                bindImage(0, r[l], GLES31.GL_WRITE_ONLY, GLES30.GL_R32F)
+                u2i("uSize", lw[l], lh[l])
+                if (top) u2i("uCSize", lw[l], lh[l]) else u2i("uCSize", lw[l + 1], lh[l + 1])
+                u1i("uTop", if (top) 1 else 0); u1i("uFinal", if (l == 0) 1 else 0)
+                dispatch(lw[l], lh[l])
+                // Bir üst (kaba) katman artık gerekmez
+                if (!top) { deleteTexture(r[l + 1]); made.remove(r[l + 1]) }
+            }
+            GLES20.glFinish()
+            if (oomPending("yerel ton eşleme")) return null
+            result = r[0]
+            return Triple(r[0], qw, qh)
+        } catch (e: Exception) {
+            // Ton eşleme isteğe bağlı: bellek ya da sürücü sorununda fotoğraf onsuz çıkar
+            Log.w(TAG, "Yerel ton eşleme atlandı", e)
+            clearGlErrors()
+            return null
+        } finally {
+            for (t in made) if (t != result) deleteTexture(t)
+        }
+    }
+
+    /** Tek değerli 1x1 r32f doku. */
+    private fun constTexture(v: Float): Int {
+        val id = newTexture(1, 1, GLES30.GL_R32F)
+        val fb = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        fb.put(v).position(0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id)
+        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, 1, 1, GLES30.GL_RED, GLES20.GL_FLOAT, fb)
+        glCheck("sabit doku")
+        return id
     }
 
     /** Lens gölgeleme haritası dokusu (yoksa 1x1 birim). */

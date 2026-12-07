@@ -1,4 +1,4 @@
-// Malvar-He-Cutler demozaik, renk matrisi, ton eğrisi, sRGB.
+// Malvar-He-Cutler demozaik, renk matrisi, yerel ton kazancı, doygunluk, ton eğrisi, sRGB.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 3) readonly buffer Acc { vec4 acc[]; };
 layout(rgba8, binding = 0) writeonly uniform highp image2D outImg;
@@ -8,21 +8,28 @@ uniform mat3 uCcm;       // beyaz dengeli kamera RGB -> doğrusal sRGB
 uniform float uGain;     // pozlama kazancı
 uniform float uShoulder; // bu değerin üstü yumuşakça sıkıştırılır
 uniform float uContrast; // S eğrisi miktarı (0..1)
+uniform float uSat;      // doygunluk (1: değişmez)
+layout(binding = 0) uniform highp sampler2D gainMap; // yerel ton kazancı (yarım çözünürlük, r32f)
+uniform ivec2 uGainSize; // 1x1 ise ton eşleme yok (değer 1)
+
+float gainAt(ivec2 p) {
+    vec2 c = (vec2(p) + 0.5) * 0.5 - 0.5;
+    vec2 f = floor(c);
+    vec2 t = c - f;
+    ivec2 i = ivec2(f);
+    ivec2 m = uGainSize - 1;
+    float a = texelFetch(gainMap, clamp(i, ivec2(0), m), 0).r;
+    float b = texelFetch(gainMap, clamp(i + ivec2(1, 0), ivec2(0), m), 0).r;
+    float c2 = texelFetch(gainMap, clamp(i + ivec2(0, 1), ivec2(0), m), 0).r;
+    float d = texelFetch(gainMap, clamp(i + ivec2(1, 1), ivec2(0), m), 0).r;
+    return mix(mix(a, b, t.x), mix(c2, d, t.x), t.y);
+}
 
 float B(int x, int y) {
     // Kenarda aynalama (Bayer düzenini bozmaz)
     if (x < 0) x = -x; else if (x >= uSize.x) x = 2 * (uSize.x - 1) - x;
     if (y < 0) y = -y; else if (y >= uSize.y) y = 2 * (uSize.y - 1) - y;
     return acc[(y >> 1) * (uSize.x >> 1) + (x >> 1)][(x & 1) + 2 * (y & 1)];
-}
-
-float tone(float x) {
-    float t = uShoulder;
-    return x <= t ? x : t + (1.0 - t) * (1.0 - exp(-(x - t) / (1.0 - t)));
-}
-
-float srgb(float x) {
-    return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
 void main() {
@@ -61,8 +68,13 @@ void main() {
         float lo = min(lin.r, min(lin.g, lin.b));
         if (lo < 0.0) lin = vec3(lum) + (lin - vec3(lum)) * (lum / (lum - lo));
     }
-    lin = max(lin, vec3(0.0)) * uGain;
-    vec3 o = vec3(srgb(tone(lin.r)), srgb(tone(lin.g)), srgb(tone(lin.b)));
+    lin = max(lin, vec3(0.0)) * (uGain * gainAt(p));
+    if (uSat != 1.0) {
+        float l2 = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        lin = max(vec3(l2) + (lin - vec3(l2)) * uSat, vec3(0.0));
+    }
+    float t = uShoulder;
+    vec3 o = vec3(enc(tcurve(lin.r, t)), enc(tcurve(lin.g, t)), enc(tcurve(lin.b, t)));
     o = clamp(o, 0.0, 1.0);
     o = mix(o, o * o * (3.0 - 2.0 * o), uContrast);
     imageStore(outImg, p, vec4(o, 1.0));

@@ -24,7 +24,7 @@ RAW açıksa birleştirilmiş DNG de kaydedilir. Shader'lar `app/src/main/assets
 
 Üst çubuktaki **GECE** düğmesiyle açılır (ana, geniş, ön kamera). Deklanşöre basınca:
 
-1. Önizlemenin otomatik pozlamasından toplam ışık hedefi çıkarılır; kare başına en çok 1/5 sn ve
+1. Önizlemenin otomatik pozlamasından toplam ışık hedefi çıkarılır; kare başına en çok 1/8 sn ve
    ISO 800 (gerçek analog sınır) olacak şekilde bölünür. 6–15 kare, toplam ~3 sn.
    Pro modda ISO/enstantane elle verilmişse onlar kullanılır (sehpada uzun pozlama).
 2. Kareler art arda manuel pozlamayla çekilir (odak ve beyaz denge kilitli) ve geldikçe GPU'ya
@@ -36,6 +36,24 @@ RAW açıksa birleştirilmiş DNG de kaydedilir. Shader'lar `app/src/main/assets
 
 Sentetik sınama (12 kare, ISO 800): gürültü 2,95 kat az (üst sınır 3,46), PSNR +7,4 dB,
 hareketli nesnede hayalet yok, bulanık kare en düşük netlik puanını aldı.
+
+## HDR ve ton (v0.4)
+
+1. **Parlak bölge kurtarma:** Deklanşöre basınca referans karede beyaza yakın piksel oranı ölçülür
+   (seyrek örnek, ~250 bin piksel). %0,1'i geçerse aynı odak ve beyaz dengeyle 2 EV koyu bir RAW kare
+   çekilir, referansa hizalanır ve kırpılmaya yakın kanallar (0,85–0,97) ondan tamamlanır
+   (`hdr_dark.comp`; `max(birleşik, koyu)`: koyu kare parlak bölgeyi karartamaz).
+2. **Yerel ton eşleme:** Üç sanal pozlama (-2 EV, 0, +2 EV; gecede +1 EV) ton eğrisinden geçirilir,
+   Mertens ağırlıklarıyla 6 katmanlı Laplace piramidinde birleştirilir (`ltm_*.comp`). Sonuç yarım
+   çözünürlüklü bir kazanç haritasıdır; demozaik bunu doğrusal renge uygular. Gölgeler açılır, gökyüzü
+   ve pencere ayrıntısı geri gelir, orta tonlar az değişir.
+3. Hafif doygunluk desteği (1,1).
+
+Ayarlar `HdrProcessor.kt` başında: `HDR_CLIP_*`, `LTM_*`, `SATURATION`; `CameraController.kt`
+başında `HDR_CLIP_LEVEL`, `HDR_CLIP_FRACTION`, `HDR_DARK_STOPS`.
+
+Sentetik sınama (pencere kırpmanın 4 katına kadar parlak): pencere hatası 1,41 → 0,013; pencerede
+beyaza kırpılan piksel %98 → %0; gölge 0,13 → 0,23; orta ton 0,46 → 0,45; pencere kenarında hale ~%2.
 
 ## Derleme
 
