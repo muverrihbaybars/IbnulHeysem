@@ -98,6 +98,39 @@ Sentetik sınama (6 kare, 900 yıldız, 300 sıcak piksel, kare başına 0,4–7
 gece yolunda yıldızların %23–43'ü siliniyordu, astroda %0; yıldız akısı 0,59 → 0,94–0,99; güçlü
 sıcak piksellerin %98'i yakalanıyor, 8σ aykırı nokta 24 → 7; gürültü 2,25 kat az (üst sınır 2,45).
 
+## Portre (v0.13)
+
+Üst çubuktaki **PORTRE** düğmesiyle açılır (ana kamera, 1x ve 2x; HDR+ açık olmalı, gece moduyla birlikte
+olmaz). Telefonda derinlik algılayıcısı yok; derinlik lensin bulanıklığından çıkarılır (odak taraması):
+
+1. Halka tampondaki HDR+ kareleri özneye odaklıdır (S). Kareler GPU'ya kopyalanınca aynı pozlamayla iki
+   RAW kare daha çekilir: yakına (öznenin iki katı diyoptri, N) ve sonsuza (F) odaklı. Her konumda 3 kare
+   istenir, lens oturmuş (LENS_STATE durağan) en son kare kullanılır; sonra lens özneye döner.
+2. `pt_energy.comp`: her blokta (16x16 sensör pikseli, 32x32'lik pencere) iki bantta Laplace enerjisi ve
+   beklenen gürültü enerjisi; odak karelerinde pencere karo hizalamasıyla referansa taşınır.
+3. `Portrait.estimate`: gürültü çıkarılmış enerjinin logaritması odak konumuna göre parabol çizer (Gauss
+   bulanıklık); üç noktadan tepesi noktanın uzaklığıdır (diyoptri). Güven: kareler arası enerji farkı.
+4. `Portrait.fill`: dokusuz bloklar (gök, duvar, ten) renk kılavuzlu yayılmayla doldurulur: değer yalnız
+   rengi benzer komşulardan yol boyunca gelir; bağı olmayan bölge uzak arka plana gider. Kaba ızgaradan
+   başlayan kırmızı-siyah Gauss-Seidel (CPU, ~100 ms).
+5. Bulanıklık yarıçapı: odaktan %30 içinde 0, sonsuzdaki arka planda görüntü genişliğinin %1,2'si (2x'te
+   1,5 katı), ön planda en çok bunun 1,5 katı. Özne 2 m'den uzaksa orantılı azalır, 6,7 m'den uzaksa portre
+   yapılmaz.
+6. `pt_coc` / `pt_bokeh` / `pt_comp`: blok derinliği her pikselin kendi rengiyle tam çözünürlüğe büyütülür
+   (en benzer renkli blok); çeyrek çözünürlükte disk bulanıklığı (128 örnek, komşunun ışığı ancak kendi
+   yarıçapı yetiyorsa gelir; odaktan uzak komşu net öznenin üstüne taşmaz), kırpılmış parlak noktalar
+   güçlendirilir (ışık daireleri). Net ve bulanık görüntü 1–3 px yarıçap aralığında birleştirilir.
+
+Derinlik haritası her çekimde `Download/IbnulHeysem/derinlik_*.png` olarak kaydedilir (solda ölçülen,
+koyu kırmızı: güvensiz; ortada doldurulmuş; sağda güven; yakın açık). Deneme menüsünde
+"Portre: arka plan bulanıklığı" ve "Portre: dokusuz yerleri doldurma" kapatılabilir.
+
+Sentetik sınama (`sinama/portre`, shader'lar llvmpipe'ta çalıştırıldı; 1 m'de özne, 6,7 m'de dokulu arka
+plan, sonsuzda gök, dokusuz duvar, ISO 400; odak kareleri 2–3 px kaymış): blokların %64'ü güvenilir,
+ortalama hata 0,11 D (doldurulmuş 0,13 D); özne içi değişim 0,1/255, arka plan ayrıntısı %10'a iniyor,
+kenarda özne renginin arka plana taşması (R-G) 17,7 → 5,5. Odak kareleri simetrik olmalı (3 D / 0 D'de
+özne 1,39 D ölçülüyor). Az dokulu yüzün iç kısmı 0,6–0,8 D dolduruluyor (odak toleransı içinde, net).
+
 ## Derleme
 
 `main` dalına her gönderimde GitHub Actions APK'yı derler ve **Releases** sayfasına koyar.
@@ -114,3 +147,8 @@ Sürüm numarası `gradle.properties` içindeki `appVersionPrefix` + derleme num
 - **v0.6** Uzaysal gürültü azaltma
 - **v0.7** 2x süper çözünürlük zoom
 - **v0.8** Astro (sehpa, uzun pozlama)
+- **v0.9** Yanal renk sapması düzeltmesi
+- **v0.10** Mor saçak bastırma
+- **v0.11** Astro geliştirmeleri (gök/yer ayrımı, sehpa algılama)
+- **v0.12** Deneme menüsü (işleme adımlarını kapatma)
+- **v0.13** Portre (odak taramasından derinlik, arka plan bulanıklığı)

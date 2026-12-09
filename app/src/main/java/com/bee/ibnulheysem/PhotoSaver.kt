@@ -63,6 +63,24 @@ object PhotoSaver {
         null
     }
 
+    /** Deneme görüntüsünü (ör. portre derinlik haritası) İndirilenler/IbnulHeysem klasörüne PNG olarak yazar. */
+    fun saveDownloadImage(resolver: ContentResolver, fileName: String, bmp: Bitmap): Uri? {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, LOG_FOLDER)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values) ?: return null
+        try {
+            resolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                ?: throw IllegalStateException("Dosya açılamadı")
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            throw e
+        }
+        return uri
+    }
+
     fun thumbnail(resolver: ContentResolver, uri: Uri): Bitmap? =
         try {
             resolver.loadThumbnail(uri, Size(240, 240), null)

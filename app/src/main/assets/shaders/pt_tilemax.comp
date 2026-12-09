@@ -1,0 +1,22 @@
+// Portre (v0.13): çeyrek görüntünün uTile x uTile karolarında en büyük bulanıklık yarıçapı. Toplama
+// (pt_bokeh) her pikselde çevresindeki 3x3 karonun en büyüğü kadar uzağa bakar: büyük yarıçaplı bir
+// komşunun ışığı bu piksele ulaşabilir.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform highp sampler2D q;
+layout(r32f, binding = 0) writeonly uniform highp image2D outT;
+uniform ivec2 uQSize;
+uniform ivec2 uTiles;
+uniform int uTile;
+
+void main() {
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (t.x >= uTiles.x || t.y >= uTiles.y) return;
+    float m = 0.0;
+    for (int j = 0; j < uTile; j++) {
+        for (int i = 0; i < uTile; i++) {
+            ivec2 p = min(t * uTile + ivec2(i, j), uQSize - 1);
+            m = max(m, abs(texelFetch(q, p, 0).a));
+        }
+    }
+    imageStore(outT, t, vec4(m));
+}

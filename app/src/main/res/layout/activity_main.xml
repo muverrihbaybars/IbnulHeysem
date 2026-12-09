@@ -31,6 +31,11 @@
             android:text="GECE" />
 
         <TextView
+            android:id="@+id/btnPortrait"
+            style="@style/Pill"
+            android:text="PORTRE" />
+
+        <TextView
             android:id="@+id/txtInfo"
             android:layout_width="0dp"
             android:layout_height="wrap_content"

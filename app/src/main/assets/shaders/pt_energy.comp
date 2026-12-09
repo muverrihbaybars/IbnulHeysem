@@ -1,0 +1,58 @@
+// Portre (v0.13): odak ölçüsü. Her blok (uBlock x uBlock gri piksel) için, blok merkezli 2·uBlock'luk
+// pencerede iki bantta Laplace enerjisi (ince: katman 0, kaba: katman 1) ve aynı pencerede beklenen
+// gürültü enerjisi. Bulanıklık arttıkça enerji düşer; aynı noktanın özneye, yakına ve uzağa odaklı
+// karelerdeki enerjisinden noktanın uzaklığı çıkarılır (Portrait.kt).
+// Odak karelerinde pencere karo hizalamasıyla (referansa göre) kaydırılır.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform highp sampler2D g0;   // gri, katman 0 (RAW / 2)
+layout(binding = 1) uniform highp sampler2D g1;   // gri, katman 1 (katman 0 / 2)
+layout(std430, binding = 2) readonly buffer Al { ivec2 al[]; };
+layout(std430, binding = 7) writeonly buffer Out { vec2 outE[]; };
+uniform ivec2 uSize;     // katman 0 boyutu
+uniform ivec2 uSize1;    // katman 1 boyutu
+uniform ivec2 uBlocks;
+uniform int uBlock;      // blok kenarı (katman 0 pikseli, çift)
+uniform ivec2 uTiles;
+uniform int uTile;
+uniform int uUseAlign;   // 1: pencere karo kaydırmasıyla taşınır (odak kareleri)
+uniform vec2 uNoise;     // RAW gürültüsü: varyans = s·x + o (beyaz = 1)
+
+float G0(ivec2 p) { return texelFetch(g0, clamp(p, ivec2(0), uSize - 1), 0).r; }
+float G1(ivec2 p) { return texelFetch(g1, clamp(p, ivec2(0), uSize1 - 1), 0).r; }
+
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+    if (b.x >= uBlocks.x || b.y >= uBlocks.y) return;
+    ivec2 d = ivec2(0);
+    if (uUseAlign == 1) {
+        ivec2 c = b * uBlock + uBlock / 2;
+        ivec2 t = clamp(c / uTile, ivec2(0), uTiles - 1);
+        d = al[t.y * uTiles.x + t.x];
+    }
+    // Katman 0: gri piksel 4 RAW pikselinin ortalaması, varyansı (s·x + o) / 4; Laplace (4, -1 x4)
+    // bağımsız gürültünün varyansını 20 katına çıkarır
+    ivec2 o0 = b * uBlock - uBlock / 2 + d;
+    int w = 2 * uBlock;
+    float e = 0.0, nz = 0.0;
+    for (int j = 0; j < w; j++) {
+        for (int i = 0; i < w; i++) {
+            ivec2 p = o0 + ivec2(i, j);
+            float v = G0(p);
+            float l = 4.0 * v - G0(p + ivec2(1, 0)) - G0(p - ivec2(1, 0)) - G0(p + ivec2(0, 1)) - G0(p - ivec2(0, 1));
+            e += l * l;
+            nz += 5.0 * max(uNoise.x * v + uNoise.y, 0.0);
+        }
+    }
+    // Katman 1: 2x2 kutu ortalaması, varyans (s·x + o) / 16
+    ivec2 o1 = o0 >> 1;
+    for (int j = 0; j < uBlock; j++) {
+        for (int i = 0; i < uBlock; i++) {
+            ivec2 p = o1 + ivec2(i, j);
+            float v = G1(p);
+            float l = 4.0 * v - G1(p + ivec2(1, 0)) - G1(p - ivec2(1, 0)) - G1(p + ivec2(0, 1)) - G1(p - ivec2(0, 1));
+            e += l * l;
+            nz += 1.25 * max(uNoise.x * v + uNoise.y, 0.0);
+        }
+    }
+    outE[b.y * uBlocks.x + b.x] = vec2(e, nz);
+}

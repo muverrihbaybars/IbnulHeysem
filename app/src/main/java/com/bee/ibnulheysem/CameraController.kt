@@ -147,6 +147,8 @@ class CameraController(private val context: Context, private val listener: Camer
     @Volatile var nightEnabled = false
     /** Gece modunun astro (sehpa) biçimi: nightEnabled ile birlikte. */
     @Volatile var astroEnabled = false
+    /** Portre (v0.13): HDR+ çekiminden sonra odak taraması, derinliğe göre arka plan bulanıklığı. */
+    @Volatile var portraitEnabled = false
     /** Kullanıcının seçtiği yakınlaştırma (1 ya da 2). Yalnız ana kamerada uygulanır ([zoomFor]). */
     @Volatile var zoom = 1
     private var ringMode = false
@@ -155,6 +157,9 @@ class CameraController(private val context: Context, private val listener: Camer
     private var heldByJob = 0
     private var stillRawExpected = 0
     private var activeJob: Shot? = null
+    /** Portre: odak kareleri beklenen iş (kareler GPU'ya kopyalandıktan sonra çekilir). */
+    private var focusJob: HdrJob? = null
+    private var focusSeqEnded = false
     private var hdrWarned = false
     private val ring = ArrayDeque<Image>()
     private val ringResults = object : LinkedHashMap<Long, TotalCaptureResult>() {
@@ -164,6 +169,7 @@ class CameraController(private val context: Context, private val listener: Camer
     private class ShotTag(val baseName: String, val withRaw: Boolean, val orientation: Int, val info: CameraInfo)
     private class NightTag(val job: NightJob)
     private class DarkTag(val job: HdrJob)
+    private class FocusTag(val job: HdrJob, val pos: Int)
 
     // ---------------------------------------------------------------- yaşam döngüsü
 
@@ -219,6 +225,8 @@ class CameraController(private val context: Context, private val listener: Camer
         // GPU'ya kopyalama sürüyorsa bitmesini bekler, sonra görüntüleri bırakır
         activeJob?.let { if (it is HdrJob) it.releaseAll() else it.releaseImages() }
         activeJob = null
+        focusJob?.closeFocus()
+        focusJob = null
         clearRing()
         ringResults.clear()
         ringMode = false; rawPaused = false; heldByJob = 0; stillRawExpected = 0
@@ -318,6 +326,21 @@ class CameraController(private val context: Context, private val listener: Camer
     /** Astro: gece modu + astro shader'ları; makroda yok. */
     private fun astroCapable(ci: CameraInfo) =
         nightCapable(ci) && processor.astroError == null && ci.profile.astroMaxFrameNs > 0
+
+    /** Portre: HDR+ (halka tampon) + ana kamera + elle odak. */
+    private fun portraitCapable(ci: CameraInfo) =
+        hdrCapable(ci) && ci.fullOrBetter && ci.kind == LensKind.MAIN && ci.afAvailable && ci.manualSensor &&
+            processor.portraitError == null
+
+    /** Portre şu an kullanılamıyorsa nedeni. */
+    fun portraitBlockReason(): String? {
+        val ci = info ?: return "Kamera henüz açılmadı"
+        return hdrBlockReason()
+            ?: (if (!hdrEnabled) "HDR+ kapalı" else null)
+            ?: (if (ci.kind != LensKind.MAIN) "yalnız ana kamerada (1x ve 2x)" else null)
+            ?: (if (!ci.afAvailable || !ci.manualSensor) "bu kamerada odak elle ayarlanamıyor" else null)
+            ?: processor.portraitError
+    }
 
     /** Önizleme astro biçiminde mi (ASTRO seçili ve bu lenste kullanılabilir). */
     fun astroPreview(ci: CameraInfo? = info): Boolean {
@@ -698,6 +721,14 @@ class CameraController(private val context: Context, private val listener: Camer
         // 2x: süper çözünürlük; birleştirilmiş DNG ve koyu kare yok (DNG'nin gölgeleme/bozulma bilgisi tam kareye göre)
         val job = HdrJob(frames, ci, jpegOrientation(ci), base, rawEnabled && z == 1, biasStops,
             SystemClock.elapsedRealtime(), zoom = z)
+        if (portraitEnabled && portraitCapable(ci)) {
+            // Özne: halka referansının odağı. Yakın ve uzak odak kareleri, kareler GPU'ya kopyalanınca çekilir.
+            val subj = frames.last().result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+            val plan = subj?.let { Portrait.plan(it, ci.minFocus) }
+            if (plan != null) job.portrait = plan
+            else main.post { listener.onHdrUnavailable(if (subj == null) "Portre: odak uzaklığı bilinmiyor, HDR+ çekildi"
+                else "Portre: özne çok uzak (${"%.1f".format(Locale("tr"), 1f / maxOf(subj, 0.01f))} m), HDR+ çekildi") }
+        }
         activeJob = job
         // Sahnede kırpılan parlak bölge varsa koyu kare iste (işlemci onu kısa bir süre bekler)
         val ref = frames.last()
@@ -805,6 +836,114 @@ class CameraController(private val context: Context, private val listener: Camer
             Log.w(TAG, "koyu kare alınamadı, neden ${failure.reason}")
             (request.tag as? DarkTag)?.job?.darkFailed = true
             if (stillRawExpected > 0) stillRawExpected--
+        }
+    }
+
+    // ---------------------------------------------------------------- Portre (v0.13)
+
+    /**
+     * Portre: referansla aynı pozlama ve beyaz dengesinde, önce yakına sonra sonsuza odaklı RAW kareler
+     * (konum başına Portrait.SETTLE_FRAMES kare: lens oturana dek; en son durağan olanı kullanılır), sonra
+     * lens özneye geri döner. RAW akışı bu sırada kapalı kalır (kareler halka tampona karışmasın).
+     */
+    private fun requestFocus(job: HdrJob): Boolean {
+        val plan = job.portrait ?: return false
+        val ci = job.info
+        val dev = device ?: return false
+        val s = session ?: return false
+        val raw = rawReader ?: return false
+        val preview = previewSurface ?: return false
+        val ref = job.frames.last().result
+        val iso = ref.get(CaptureResult.SENSOR_SENSITIVITY) ?: return false
+        val exp = ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return false
+        try {
+            fun req(focus: Float, tag: FocusTag?): CaptureRequest {
+                val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                b.addTarget(preview)
+                if (tag != null) b.addTarget(raw.surface)
+                b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+                ref.get(CaptureResult.SENSOR_FRAME_DURATION)?.let { b.set(CaptureRequest.SENSOR_FRAME_DURATION, it) }
+                b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+                b.set(CaptureRequest.CONTROL_AWB_MODE, settings.awbMode)
+                b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                if (ci.ois) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                if (tag != null && ci.shadingMap) {
+                    b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                }
+                applyZoom(b, ci)
+                b.setTag(tag)
+                return b.build()
+            }
+            val n = Portrait.SETTLE_FRAMES
+            val reqs = ArrayList<CaptureRequest>()
+            repeat(n) { reqs.add(req(plan.near, FocusTag(job, 0))) }
+            repeat(n) { reqs.add(req(plan.far, FocusTag(job, 1))) }
+            reqs.add(req(plan.subject, null))   // lens özneye dönsün (önizleme)
+            job.expectFocus(n)
+            focusJob = job
+            focusSeqEnded = false
+            rawPaused = true
+            stillRawExpected += 2 * n
+            s.captureBurst(reqs, focusCallback, handler)
+            Log.i(TAG, String.format(Locale.US, "Portre: odak kareleri istendi (yakın %.2f, uzak %.2f, özne %.2f D; ISO %d, %d µs)",
+                plan.near, plan.far, plan.subject, iso, exp / 1000))
+            handler?.postDelayed({ if (focusJob === job) endFocus(force = true) }, 4000)
+            return true
+        } catch (e: Exception) {
+            Log.w(TAG, "portre odak kareleri istenemedi", e)
+            if (focusJob === job) endFocus(force = true)
+            return false
+        }
+    }
+
+    private val focusCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (request.tag !is FocusTag) return
+            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            pendingResults[ts] = result
+            tryPairRaw(ts)
+        }
+
+        override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            val t = request.tag as? FocusTag ?: return
+            Log.w(TAG, "portre odak karesi alınamadı, neden ${failure.reason}")
+            t.job.focusMissed(t.pos)
+            if (stillRawExpected > 0) stillRawExpected--
+            maybeEndFocus()
+        }
+
+        override fun onCaptureSequenceCompleted(s: CameraCaptureSession, sequenceId: Int, frameNumber: Long) {
+            focusSeqEnded = true
+            maybeEndFocus()
+        }
+
+        override fun onCaptureSequenceAborted(s: CameraCaptureSession, sequenceId: Int) {
+            focusJob?.focusFailed = true
+            endFocus(force = true)
+        }
+    }
+
+    /** Bütün odak kareleri eşleştiyse RAW akışını yeniden aç. */
+    private fun maybeEndFocus() {
+        if (focusJob != null && focusSeqEnded && stillRawExpected == 0) endFocus(force = false)
+    }
+
+    private fun endFocus(force: Boolean) {
+        if (focusJob == null) return
+        focusJob = null
+        if (force) {
+            stillRawExpected = 0
+            pendingRaw.values.forEach { try { it.close() } catch (_: Exception) {} }
+            pendingRaw.clear()
+            pendingResults.clear()
+        }
+        if (activeJob == null) {
+            rawPaused = false
+            updatePreviewInternal()
         }
     }
 
@@ -967,13 +1106,17 @@ class CameraController(private val context: Context, private val listener: Camer
                 if (activeJob !== job) return@post
                 activeJob = null
                 heldByJob = 0
-                rawPaused = false
+                rawPaused = focusJob != null
                 if (job is NightJob || (job is HdrJob && job.darkExpected)) {
                     // Eşleşmeden kalan kareleri ve sonuçları temizle
                     stillRawExpected = 0
                     pendingRaw.values.forEach { try { it.close() } catch (_: Exception) {} }
                     pendingRaw.clear()
                     pendingResults.clear()
+                }
+                // Portre: halka kareleri bırakıldı (RAW tamponu boş), şimdi yakın ve uzak odak kareleri
+                if (job is HdrJob && job.portrait != null && info === job.info && !requestFocus(job)) {
+                    job.focusFailed = true
                 }
                 updatePreviewInternal()
             }
@@ -1017,11 +1160,21 @@ class CameraController(private val context: Context, private val listener: Camer
                     (if (job.distortionFixed && job.info.kind != LensKind.MAIN) " · bozulma düzeltildi" else "") +
                     (job.caFixed?.let { " · renk sapması düzeltildi" + if (it != "ölçüldü") " ($it)" else "" } ?: "") +
                     (if (job.fringeFixed >= HdrProcessor.PF_REPORT_MIN) " · mor saçak bastırıldı" else "") +
+                    ((job as? HdrJob)?.portraitNote?.let { " · $it" } ?: "") +
                     (job.note?.let { " · $it" } ?: "") +
                     (if (!job.steps.allOn) " · deneme, kapalı: ${job.steps.offText}" else "")
                 main.post {
                     listener.onPhotoSaved(uri, err)
                     if (uri != null) listener.onHdrDone(summary)
+                }
+                output.depthMap?.let { m ->
+                    try {
+                        PhotoSaver.saveDownloadImage(context.contentResolver, "derinlik_${job.baseName}.png", m)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "derinlik haritası kaydedilemedi", e)
+                    } finally {
+                        m.recycle()
+                    }
                 }
                 output.dng?.let { buf ->
                     var ok = false
@@ -1050,7 +1203,7 @@ class CameraController(private val context: Context, private val listener: Camer
             ex.setAttribute(ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER)
             ex.setAttribute(ExifInterface.TAG_MODEL, android.os.Build.MODEL)
             val extra = if ((job as? HdrJob)?.darkUsed == true) " +dark" else ""
-            val sr = if (job.superRes) " superres" else ""
+            val sr = (if (job.superRes) " superres" else "") + (if ((job as? HdrJob)?.portraitDone == true) " portrait" else "")
             val off = job.steps.offExif.let { if (it.isEmpty()) "" else " $it" }
             ex.setAttribute(ExifInterface.TAG_SOFTWARE, "IbnulHeysem ${job.label} ${job.mergedCount} frames$extra$sr$off")
             if (job.zoom == 2) ex.setAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO, "2/1")
@@ -1081,6 +1234,10 @@ class CameraController(private val context: Context, private val listener: Camer
             if (r != null) appendLine("ISO ${r.get(CaptureResult.SENSOR_SENSITIVITY)}, pozlama ${r.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns")
             appendLine("Birleştirilen kare: ${job.mergedCount}" + (job.note?.let { " ($it)" } ?: ""))
             if (!job.steps.allOn) appendLine("Deneme menüsünde kapalı adımlar: ${job.steps.offText}")
+            (job as? HdrJob)?.portrait?.let { p ->
+                appendLine(String.format(Locale.US, "Portre: özne %.2f D, yakın %.2f D, uzak %.2f D", p.subject, p.near, p.far) +
+                    ((job as? HdrJob)?.portraitNote?.let { " · $it" } ?: ""))
+            }
             appendLine("GPU: ${processor.gpuInfo}" + (processor.initError?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""))
             try {
                 val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
@@ -1174,6 +1331,11 @@ class CameraController(private val context: Context, private val listener: Camer
         }
         (result.request.tag as? DarkTag)?.let { dt ->
             if (activeJob !== dt.job || !dt.job.offerDark(RawFrame(image, result))) image.close()
+            return
+        }
+        (result.request.tag as? FocusTag)?.let { ft ->
+            if (focusJob !== ft.job || !ft.job.offerFocus(ft.pos, RawFrame(image, result))) image.close()
+            maybeEndFocus()
             return
         }
         val tag = result.request.tag as? ShotTag

@@ -75,7 +75,81 @@ class HdrJob(
 ) : Shot(info, rotation, baseName, saveDng, startMs, zoom) {
     private val lock = Object()
     private var released = false
-    override val label get() = if (zoom == 2) "HDR+ 2x" else "HDR+"
+    override val label get() = (if (portrait != null) "Portre" else "HDR+") + if (zoom == 2) " 2x" else ""
+
+    // Portre (v0.13): deklanşörden sonra yakına ve sonsuza odaklı RAW kareler (konum 0: yakın, 1: uzak)
+    /** Odak taraması planı (null: portre değil). Kamera iş parçacığında, iş gönderilmeden önce verilir. */
+    @Volatile var portrait: Portrait.Plan? = null
+    /** Özet satırı için portre sonucu ("özne 1,2 m · derinlik %64 ölçüldü" ya da neden yapılamadığı). */
+    @Volatile var portraitNote: String? = null
+    /** Portre bulanıklığı uygulandı. */
+    @Volatile var portraitDone = false
+    private val focusKept = arrayOfNulls<RawFrame>(2)
+    private val focusStill = BooleanArray(2)
+    private val focusSeen = IntArray(2)
+    private val focusExpected = IntArray(2)
+    private var focusClosed = false
+    @Volatile var focusFailed = false
+
+    /** Kamera iş parçacığından: odak kareleri istendi. */
+    fun expectFocus(perPosition: Int) = synchronized(lock) { focusExpected[0] = perPosition; focusExpected[1] = perPosition }
+
+    /**
+     * Kamera iş parçacığından: bir odak karesi. Konum başına en son durağan (LENS_STATE) kare tutulur, diğerleri
+     * kapatılır. İş kapandıysa false (görüntüyü çağıran kapatır).
+     */
+    fun offerFocus(pos: Int, f: RawFrame): Boolean = synchronized(lock) {
+        if (focusClosed) false else keepFocus(pos, f)
+    }
+
+    private fun keepFocus(pos: Int, f: RawFrame): Boolean {
+        val still = f.result.get(CaptureResult.LENS_STATE) == CaptureResult.LENS_STATE_STATIONARY
+        val old = focusKept[pos]
+        if (old == null || still || !focusStill[pos]) {
+            if (old != null) try { old.image.close() } catch (_: Exception) {}
+            focusKept[pos] = f
+            focusStill[pos] = still
+        } else {
+            try { f.image.close() } catch (_: Exception) {}
+        }
+        focusSeen[pos]++
+        return true
+    }
+
+    /** Kamera iş parçacığından: bir odak karesi alınamadı. */
+    fun focusMissed(pos: Int) = synchronized(lock) { focusSeen[pos]++ }
+
+    /**
+     * GPU iş parçacığından: odak karelerini en çok [timeoutMs] bekler; ikisi de geldiyse (yakın, uzak) döner,
+     * görüntülerin sahipliği çağırana geçer. Gelmeyen varsa null (gelenler kapatılır).
+     */
+    fun awaitFocus(timeoutMs: Long): Pair<RawFrame, RawFrame>? {
+        val end = SystemClock.elapsedRealtime() + timeoutMs
+        while (true) {
+            synchronized(lock) {
+                val done = focusExpected[0] > 0 && focusSeen[0] >= focusExpected[0] && focusSeen[1] >= focusExpected[1]
+                if (done || focusFailed || focusClosed || SystemClock.elapsedRealtime() >= end) {
+                    val n = focusKept[0]; val f = focusKept[1]
+                    focusKept[0] = null; focusKept[1] = null
+                    focusClosed = true
+                    if (n != null && f != null) return Pair(n, f)
+                    n?.let { try { it.image.close() } catch (_: Exception) {} }
+                    f?.let { try { it.image.close() } catch (_: Exception) {} }
+                    return null
+                }
+            }
+            Thread.sleep(20)
+        }
+    }
+
+    /** Odak karelerinin kabulünü kapatır, tutulanları bırakır. */
+    fun closeFocus() = synchronized(lock) {
+        focusClosed = true
+        for (i in 0..1) {
+            focusKept[i]?.let { try { it.image.close() } catch (_: Exception) {} }
+            focusKept[i] = null
+        }
+    }
 
     // Koyu kare (parlak bölge kurtarma)
     @Volatile var darkExpected = false
@@ -119,6 +193,7 @@ class HdrJob(
     fun releaseAll() {
         releaseImages()
         closeDark()
+        closeFocus()
     }
 }
 
@@ -171,7 +246,9 @@ class NightJob(
     }
 }
 
-class HdrOutput(val bitmap: Bitmap, val dng: ByteBuffer?, val rawWidth: Int, val rawHeight: Int, val frameCount: Int)
+class HdrOutput(val bitmap: Bitmap, val dng: ByteBuffer?, val rawWidth: Int, val rawHeight: Int, val frameCount: Int,
+                /** Portre: derinlik haritası (deneme için İndirilenler'e kaydedilir). */
+                val depthMap: Bitmap? = null)
 
 interface HdrCallback {
     /** Kareler GPU'ya kopyalandı, görüntüler bırakıldı. GPU iş parçacığında çağrılır. */
@@ -351,13 +428,15 @@ class HdrProcessor(private val context: Context) {
         private val SR_SHADERS = setOf("align_sub", "sr_hot", "sr_merge", "sr_norm")
         private val CA_SHADERS = setOf("ca_est", "ca_diff", "ca_fix")
         private val PF_SHADERS = setOf("pf_near", "pf_vert", "pf_fix")
+        private val PT_SHADERS = setOf("pt_energy", "pt_guide", "pt_coc", "pt_tilemax", "pt_bokeh", "pt_comp")
         /** Derlenemezse yalnız ilgili özellik kapanır (çekim yine çalışır). */
-        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS + ASTRO_SHADERS + CA_SHADERS + PF_SHADERS +
+        private val OPTIONAL_SHADERS = NIGHT_SHADERS + DENOISE_SHADERS + SR_SHADERS + ASTRO_SHADERS + CA_SHADERS + PF_SHADERS + PT_SHADERS +
             setOf("astro_seg", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up")
         private val SHADERS = listOf("gray", "down", "align", "merge_init", "merge", "clear", "wiener", "sharp",
             "dng", "hotpix", "prep", "demosaic", "output", "hdr_dark", "ltm_prep", "ltm_down", "ltm_up",
             "dn_prep", "dn_luma", "dn_chroma", "align_sub", "sr_hot", "sr_merge", "sr_norm", "astro_mask", "astro_fix", "astro_seg",
-            "ca_est", "ca_diff", "ca_fix", "pf_near", "pf_vert", "pf_fix")
+            "ca_est", "ca_diff", "ca_fix", "pf_near", "pf_vert", "pf_fix",
+            "pt_energy", "pt_guide", "pt_coc", "pt_tilemax", "pt_bokeh", "pt_comp")
 
         /**
          * 2x yakınlaştırmada kullanılan orta bölge (tam RAW koordinatı): x, y, genişlik, yükseklik.
@@ -411,6 +490,9 @@ class HdrProcessor(private val context: Context) {
         private set
     /** Astro shader'larından biri derlenemediyse hata metni (astro kapalı, gece modu çalışır). */
     @Volatile var astroError: String? = null
+        private set
+    /** Portre shader'larından biri derlenemediyse hata metni (portre kapalı, HDR+ çalışır). */
+    @Volatile var portraitError: String? = null
         private set
     /** GPU sorununda telefona kaydedilecek ayrıntılı rapor (yoksa null). */
     @Volatile var gpuReport: String? = null
@@ -527,6 +609,9 @@ class HdrProcessor(private val context: Context) {
         }
         if (errors.keys.any { it in ASTRO_SHADERS }) {
             astroError = "Astro shader'ı derlenemedi (${errors.keys.filter { it in ASTRO_SHADERS }.joinToString()})"
+        }
+        if (errors.keys.any { it in PT_SHADERS }) {
+            portraitError = "Portre shader'ı derlenemedi (${errors.keys.filter { it in PT_SHADERS }.joinToString()})"
         }
         if (errors.keys.any { it in SR_SHADERS }) {
             srError = "Süper çözünürlük shader'ı derlenemedi (${errors.keys.filter { it in SR_SHADERS }.joinToString()})"
@@ -1073,6 +1158,10 @@ class HdrProcessor(private val context: Context) {
         val zoomed = job.zoom == 2 && (refUp.w < refUp.fullW || refUp.h < refUp.fullH)
         val astro = (job as? NightJob)?.astro == true
         val st = job.steps
+        // Portre (v0.13): odak kareleri istenmişse (HDR+ yolu)
+        val pj = (job as? HdrJob)?.takeIf { it.portrait != null }
+        val ptOk = pj != null && PT_SHADERS.all { it in programs }
+        if (pj != null && !ptOk) pj.portraitNote = portraitError ?: "portre shader'ı yok"
         // Süper çözünürlük: 2x HDR+ (gece/makro Wiener yolu kırpılıp büyütülür)
         val sr = zoomed && !wiener && st.superRes && SR_SHADERS.all { it in programs }
         job.superRes = sr
@@ -1150,6 +1239,25 @@ class HdrProcessor(private val context: Context) {
                 u1i("uUsePrev", if (prev) 1 else 0); u1i("uL2", if (l == 0) 0 else 1)
                 dispatch(tiles[l][0], tiles[l][1], 8)
             }
+        }
+
+        // Portre: blok başına odak enerjisi (pt_energy). Odak karelerinde pencere karo kaydırmasıyla taşınır.
+        val pbw = (qw + Portrait.BLOCK - 1) / Portrait.BLOCK
+        val pbh = (qh + Portrait.BLOCK - 1) / Portrait.BLOCK
+        fun focusEnergy(g: IntArray, useAlign: Boolean): FloatArray {
+            val out = newBuffer(pbw.toLong() * pbh * 8)
+            use("pt_energy")
+            bindSampler(0, g[0]); bindSampler(1, g[1]); bindSsbo(2, aligns[0]); bindSsbo(7, out)
+            u2i("uSize", sizes[0][0], sizes[0][1]); u2i("uSize1", sizes[1][0], sizes[1][1])
+            u2i("uBlocks", pbw, pbh); u1i("uBlock", Portrait.BLOCK)
+            u2i("uTiles", tiles[0][0], tiles[0][1]); u1i("uTile", TILE[0]); u1i("uUseAlign", if (useAlign) 1 else 0)
+            u2f("uNoise", s.toFloat(), o.toFloat())
+            dispatch(pbw, pbh, 8)
+            glCheck("portre odak ölçüsü")
+            val r = FloatArray(pbw * pbh * 2)
+            mapBuffer(out, pbw * pbh * 8) { it.asFloatBuffer().get(r) }
+            deleteBuffer(out)
+            return r
         }
 
         /** Piksel altı hizalama + el titremesi modeli; sonuç flowTex'e yüklenir. */
@@ -1268,6 +1376,16 @@ class HdrProcessor(private val context: Context) {
         // Referans
         if (hotMask != 0) astroFix(refUp, hotMask)
         pyramid(refUp, gRef)
+        var ptS: FloatArray? = null
+        if (ptOk) {
+            try {
+                ptS = focusEnergy(gRef, false)
+            } catch (e: Exception) {
+                Log.w(TAG, "Portre: referans odak ölçüsü alınamadı", e)
+                clearGlErrors()
+                pj!!.portraitNote = "portre: odak ölçüsü alınamadı"
+            }
+        }
         if (sr) {
             // Sıcak/ölü piksel haritası (sensörde sabit: bütün karelerde aynı harita)
             use("sr_hot")
@@ -1338,6 +1456,57 @@ class HdrProcessor(private val context: Context) {
         if (stop) job.note = "GPU belleği doldu, $merged kareyle devam edildi"
         val n = merged
         job.mergedCount = n
+        // Portre: odak kareleri (yakın, uzak) → blok derinliği. Piramitler ve hizalama hâlâ bellekte;
+        // kareler genelde birleştirme sürerken gelmiş olur.
+        var depth: PtDepth? = null
+        if (ptS != null) {
+            val pl = pj!!.portrait!!
+            val t0 = SystemClock.elapsedRealtime()
+            val fr = pj.awaitFocus(Portrait.FOCUS_TIMEOUT_MS)
+            Log.i(TAG, "Portre: odak kareleri ${if (fr != null) "geldi" else "gelmedi"}, bekleme ${SystemClock.elapsedRealtime() - t0} ms")
+            if (fr == null) {
+                pj.portraitNote = if (pj.focusFailed) "portre: odak kareleri çekilemedi" else "portre: odak kareleri gelmedi"
+            } else {
+                val frames = listOf(fr.first, fr.second)
+                val en = arrayOfNulls<FloatArray>(2)
+                val xs = FloatArray(2)
+                try {
+                    for ((i, f) in frames.withIndex()) {
+                        xs[i] = f.result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: if (i == 0) pl.near else pl.far
+                        clearGlErrors()
+                        val u = upload(info, f, job.zoom)
+                        try { f.image.close() } catch (_: Exception) {}
+                        try {
+                            pyramid(u, gAlt)
+                            align()
+                            en[i] = focusEnergy(gAlt, true)
+                        } finally {
+                            deleteBuffer(u.buf)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Portre: odak kareleri işlenemedi", e)
+                    clearGlErrors()
+                    pj.portraitNote = if (e is GpuOomException) "portre: GPU belleği yetmedi" else "portre: odak kareleri işlenemedi"
+                } finally {
+                    frames.forEach { try { it.image.close() } catch (_: Exception) {} }
+                }
+                val xS = refRes.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: pl.subject
+                val eN = en[0]; val eF = en[1]
+                Log.i(TAG, String.format(Locale.US, "Portre: odak S %.2f, N %.2f, F %.2f D (plan %.2f / %.2f / %.2f)",
+                    xS, xs[0], xs[1], pl.subject, pl.near, pl.far))
+                if (eN != null && eF != null) {
+                    if (xs[0] - xS < 0.05f || xS - xs[1] < 0.05f) {
+                        pj.portraitNote = "portre: lens istenen odağa gitmedi"
+                    } else {
+                        val est = FloatArray(pbw * pbh); val conf = FloatArray(pbw * pbh)
+                        Portrait.estimate(ptS, eN, eF, xS, xs[0], xs[1], pbw, pbh, est, conf)
+                        depth = PtDepth(est, conf, pbw, pbh, xS, xs[0], xs[1])
+                        Log.i(TAG, "Portre: güvenilir blok %${Portrait.confidentPercent(conf)} ($pbw x $pbh)")
+                    }
+                }
+            }
+        }
         // Bitirmede birleştirilmiş toplam bu katsayıyla çarpılır (Wiener: kare sayısına böl)
         val norm = if (wiener) 1f / n else 1f
 
@@ -1501,6 +1670,25 @@ class HdrProcessor(private val context: Context) {
         deleteTexture(gainMap.first)
         glCheck("demozaik")
 
+        // Portre (v0.13): derinlik doldurma, bulanıklık (demozaikten sonra, sRGB görüntüde; çıktıdan önce:
+        // bozulma düzeltmesi ve döndürme bulanık görüntüye de uygulanır)
+        var rgbFinal = rgb
+        var depthMap: Bitmap? = null
+        if (depth != null) {
+            val tPt = SystemClock.elapsedRealtime()
+            try {
+                val r = portraitRender(job as HdrJob, depth, rgb, FW, FH, srcOx, srcOy, srcZ, refUp.cx, refUp.cy, zoomed)
+                rgbFinal = r.first
+                depthMap = r.second
+            } catch (e: Exception) {
+                Log.w(TAG, "Portre bulanıklığı yapılamadı", e)
+                clearGlErrors()
+                (job as HdrJob).portraitNote = if (e is GpuOomException) "portre: GPU belleği yetmedi" else "portre bulanıklığı yapılamadı"
+            }
+            if (rgbFinal != rgb) deleteTexture(rgb)
+            Log.i(TAG, "Portre: bulanıklık ${SystemClock.elapsedRealtime() - tPt} ms")
+        }
+
         // Lens bozulması + yakınlaştırma + keskinleştir + döndür
         // Çıktı: 2x çekimde orta bölge tam RAW boyutunda; normalde bitirilen görüntünün boyutu
         val VW = if (zoomed) refUp.fullW else FW
@@ -1516,7 +1704,7 @@ class HdrProcessor(private val context: Context) {
         val exact = dist == null && viewOx == srcOx && viewOy == srcOy && viewZ == srcZ && VW == FW && VH == FH
         val out = newBuffer(ow.toLong() * oh * 4)
         use("output")
-        bindImage(0, rgb, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8); bindSsbo(5, out)
+        bindImage(0, rgbFinal, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8); bindSsbo(5, out)
         u2i("uSrcSize", FW, FH); u2i("uOutSize", ow, oh); u2i("uVirtSize", VW, VH)
         u1i("uRot", rot); u1f("uSharp", if (!st.sharpen) 0f else prof.sharpen * if (zoomed) ZOOM_SHARPEN else 1f)
         u1i("uExact", if (exact) 1 else 0)
@@ -1537,7 +1725,121 @@ class HdrProcessor(private val context: Context) {
             "renk sapması ölçümü ${tCaEnd - tDnEnd} ms, düzeltmesi ${tCaFix - tCaEnd} ms (gölgeleme dahil), " +
             "mor saçak ${tPf - tCaFix} ms (${job.fringeFixed} dörtlü), " +
             "ton eşleme ${tLtmEnd - tLtm} ms, bitirme ${tEnd - tMerge} ms")
-        return HdrOutput(bmp, dng, W, H, n)
+        return HdrOutput(bmp, dng, W, H, n, depthMap)
+    }
+
+    /** Portre: blok derinliği (ölçülen), güven ve karelerin odak konumu (diyoptri). */
+    private class PtDepth(val est: FloatArray, val conf: FloatArray, val bw: Int, val bh: Int,
+                          val xS: Float, val xN: Float, val xF: Float)
+
+    /**
+     * Portre bulanıklığı. [rgb]: demozaiklenmiş görüntü (sRGB, FW x FH). Görüntü pikseli j → tam sensörde
+     * src + (j + 0,5) / srcZ - 0,5; blok b → yüklenen karede (cx, cy) gri piksel b·BLOCK ... (pt_guide uMap).
+     * Döner: yeni görüntü dokusu (bulanıklık kapalıysa ya da derinlik yoksa [rgb]) ve derinlik haritası.
+     */
+    private fun portraitRender(job: HdrJob, d: PtDepth, rgb: Int, fw: Int, fh: Int, srcOx: Int, srcOy: Int, srcZ: Int,
+                               cx: Int, cy: Int, zoomed: Boolean): Pair<Int, Bitmap?> {
+        val st = job.steps
+        val bw = d.bw; val bh = d.bh
+        val B = Portrait.BLOCK
+        // Blok merkezi: yüklenen karede 2·b·B + B - 0,5 → görüntü pikseli
+        val mapX = (cx - srcOx + B) * srcZ - 0.5f
+        val mapY = (cy - srcOy + B) * srcZ - 0.5f
+        val mapZ = 2f * B * srcZ
+        val umap = floatArrayOf(mapX, mapY, mapZ, mapZ)
+
+        // Blok renkleri (kılavuz)
+        val gbuf = newBuffer(bw.toLong() * bh * 16)
+        use("pt_guide")
+        bindImage(0, rgb, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8); bindSsbo(7, gbuf)
+        u2i("uImgSize", fw, fh); u2i("uBlocks", bw, bh); u4f("uMap", umap)
+        dispatch(bw, bh, 8)
+        glCheck("portre renk kılavuzu")
+        val guide = FloatArray(bw * bh * 4)
+        mapBuffer(gbuf, bw * bh * 16) { it.asFloatBuffer().get(guide) }
+
+        // Doldurma (CPU)
+        val t0 = SystemClock.elapsedRealtime()
+        val filled = if (st.portraitFill) Portrait.fill(d.est, d.conf, guide, bw, bh) else d.est.copyOf()
+        Log.i(TAG, "Portre: doldurma ${SystemClock.elapsedRealtime() - t0} ms")
+        val pct = Portrait.confidentPercent(d.conf)
+        val map = Portrait.debugBitmap(d.est, d.conf, filled ?: d.est, bw, bh, d.xN * 1.25f, job.rotation)
+        val dist = if (d.xS > 0.01f) 1f / d.xS else 0f
+        val where = if (dist > 0f) String.format(Locale("tr"), "özne %.1f m", dist) else "özne uzakta"
+        if (filled == null || pct < 3) {
+            job.portraitNote = "portre: derinlik ölçülemedi (doku az, %$pct)"
+            deleteBuffer(gbuf)
+            return Pair(rgb, map)
+        }
+        if (!st.portrait) {
+            job.portraitNote = "$where · derinlik %$pct · bulanıklık kapalı"
+            deleteBuffer(gbuf)
+            return Pair(rgb, map)
+        }
+
+        // Bulanıklık yarıçapı: sonsuzdaki arka plan için rInf; odaktan TOL içinde 0
+        val dS = d.xS
+        val dz = Portrait.TOL * dS
+        val far = (dS / Portrait.FAR_SUBJECT).coerceAtMost(1f)
+        val rInf = Portrait.BLUR * fw * (if (zoomed) Portrait.BLUR_ZOOM else 1f) * far
+        val coc = floatArrayOf(dS, dz, 1f / (dS - dz), Portrait.REL_MAX)
+        val jbu = floatArrayOf(1f / (2f * Portrait.JBU_SIGMA_S * Portrait.JBU_SIGMA_S), 1f / (2f * Portrait.JBU_SIGMA_R * Portrait.JBU_SIGMA_R))
+        val dHost = ByteBuffer.allocateDirect(bw * bh * 4).order(ByteOrder.nativeOrder())
+        dHost.asFloatBuffer().put(filled)
+        dHost.position(0)
+        val dbuf = newBuffer(bw.toLong() * bh * 4, dHost)
+
+        // Çeyrek çözünürlük: renk (doğrusal) + işaretli yarıçap
+        val qW = (fw + 3) / 4; val qH = (fh + 3) / 4
+        val q = newTexture(qW, qH, GLES30.GL_RGBA16F)
+        use("pt_coc")
+        bindImage(0, rgb, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8); bindImage(1, q, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+        bindSsbo(6, dbuf); bindSsbo(7, gbuf)
+        u2i("uImgSize", fw, fh); u2i("uQSize", qW, qH); u2i("uBlocks", bw, bh); u4f("uMap", umap)
+        u2f("uJbu", jbu[0], jbu[1]); u4f("uCoc", coc); u1f("uRInf", rInf / 4f); u1f("uBoost", Portrait.BOOST)
+        u1f("uZTol", Portrait.Z_TOL * dS)
+        dispatch(qW, qH)
+        glCheck("portre çeyrek görüntü")
+
+        // Karo başına en büyük yarıçap
+        val tile = maxOf(8, kotlin.math.ceil(rInf / 4f * Portrait.REL_MAX).toInt())
+        val tw = (qW + tile - 1) / tile; val th = (qH + tile - 1) / tile
+        val tmax = newTexture(tw, th, GLES30.GL_R32F)
+        use("pt_tilemax")
+        bindSampler(0, q); bindImage(0, tmax, GLES31.GL_WRITE_ONLY, GLES30.GL_R32F)
+        u2i("uQSize", qW, qH); u2i("uTiles", tw, th); u1i("uTile", tile)
+        dispatch(tw, th, 8)
+
+        // Disk bulanıklığı + küçük yarıçaplı yumuşatma (örnek greni)
+        val b1 = newTexture(qW, qH, GLES30.GL_RGBA16F)
+        use("pt_bokeh")
+        bindSampler(0, q); bindSampler(1, tmax); bindImage(0, b1, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+        u2i("uQSize", qW, qH); u2i("uTiles", tw, th); u1i("uTile", tile); u1i("uTaps", Portrait.TAPS); u1f("uScale", 1f)
+        dispatch(qW, qH)
+        glCheck("portre bulanıklık")
+        deleteTexture(q)
+        val b2 = newTexture(qW, qH, GLES30.GL_RGBA16F)
+        use("pt_bokeh")
+        bindSampler(0, b1); bindSampler(1, tmax); bindImage(0, b2, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+        u2i("uQSize", qW, qH); u2i("uTiles", tw, th); u1i("uTile", tile); u1i("uTaps", Portrait.TAPS2); u1f("uScale", Portrait.SCALE2)
+        dispatch(qW, qH)
+        deleteTexture(b1); deleteTexture(tmax)
+
+        // Tam çözünürlükte birleştirme
+        val outTex = newTexture(fw, fh, GLES30.GL_RGBA8)
+        use("pt_comp")
+        bindImage(0, rgb, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8); bindImage(1, outTex, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA8)
+        bindSampler(0, b2); bindSsbo(6, dbuf); bindSsbo(7, gbuf)
+        u2i("uImgSize", fw, fh); u2i("uQSize", qW, qH); u2i("uBlocks", bw, bh); u4f("uMap", umap)
+        u2f("uJbu", jbu[0], jbu[1]); u4f("uCoc", coc); u1f("uRInf", rInf)
+        u2f("uSharp", Portrait.SHARP0, Portrait.SHARP1)
+        dispatch(fw, fh)
+        glCheck("portre birleştirme")
+        deleteTexture(b2); deleteBuffer(dbuf); deleteBuffer(gbuf)
+        job.portraitDone = true
+        job.portraitNote = "$where · derinlik %$pct" + if (far < 1f) " · özne uzak, bulanıklık az" else ""
+        Log.i(TAG, String.format(Locale.US, "Portre: rInf %.1f px, karo %d, odak %.2f D", rInf, tile, dS))
+        return Pair(outTex, map)
     }
 
     /**

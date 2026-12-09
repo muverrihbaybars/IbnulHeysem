@@ -1,0 +1,24 @@
+// Portre (v0.13): blok başına ortalama renk (bitmiş görüntüden, sRGB). Derinlik doldurmada ve
+// tam çözünürlüğe büyütmede kılavuz: renk benzerliği aynı nesneyi gösterir, derinlik kenarı renk
+// kenarıyla birlikte gider.
+// Blok b'nin merkezi görüntüde uMap.xy + b · uMap.z (piksel), kapladığı alan uMap.w piksel.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba8, binding = 0) readonly uniform highp image2D img;
+layout(std430, binding = 7) writeonly buffer Out { vec4 outG[]; };
+uniform ivec2 uImgSize;
+uniform ivec2 uBlocks;
+uniform vec4 uMap;
+
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+    if (b.x >= uBlocks.x || b.y >= uBlocks.y) return;
+    vec2 c = uMap.xy + vec2(b) * uMap.z;
+    vec3 s = vec3(0.0);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            vec2 q = c + (vec2(float(i), float(j)) + 0.5 - 2.0) * (uMap.w * 0.25);
+            s += imageLoad(img, clamp(ivec2(floor(q + 0.5)), ivec2(0), uImgSize - 1)).rgb;
+        }
+    }
+    outG[b.y * uBlocks.x + b.x] = vec4(s / 16.0, 1.0);
+}

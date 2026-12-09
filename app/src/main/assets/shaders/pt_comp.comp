@@ -1,0 +1,79 @@
+// Portre (v0.13): tam çözünürlükte birleştirme. Her pikselin derinliği blok derinliğinden pikselin
+// kendi rengiyle kılavuzlanarak (JBU) bulunur: saç, kulak gibi kenarlar blok ızgarasından ince çıkar.
+// Yarıçap küçükse piksel net kalır, büyüdükçe çeyrek çözünürlüklü bulanık görüntüye geçilir.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(rgba8, binding = 0) readonly uniform highp image2D img;
+layout(rgba8, binding = 1) writeonly uniform highp image2D outImg;
+layout(binding = 0) uniform highp sampler2D blurQ;  // pt_bokeh çıktısı (doğrusal)
+layout(std430, binding = 6) readonly buffer Depth { float depth[]; };
+layout(std430, binding = 7) readonly buffer Guide { vec4 guide[]; };
+uniform ivec2 uImgSize;
+uniform ivec2 uQSize;
+uniform ivec2 uBlocks;
+uniform vec4 uMap;
+uniform vec2 uJbu;
+uniform vec4 uCoc;
+uniform float uRInf;     // tam çözünürlük pikseli
+uniform vec2 uSharp;     // bu yarıçap aralığında netten bulanığa geçilir
+
+// Renk kılavuzlu büyütme: 4x4 komşu blok; renk uzaklığı, en yakın renkli bloğa göre ölçülür (pikselin
+// rengi blok ortalamalarından uzak olsa da, örn. dokulu yüzeyde, en çok benzeyen blok seçilsin).
+float jbu(vec2 bc, vec3 col) {
+    ivec2 f = ivec2(floor(bc));
+    float dc2[16];
+    float z[16];
+    float sw[16];
+    float m = 1.0e9;
+    for (int k = 0; k < 16; k++) {
+        ivec2 g = f + ivec2(k % 4 - 1, k / 4 - 1);
+        ivec2 q = clamp(g, ivec2(0), uBlocks - 1);
+        vec2 dd = vec2(g) - bc;
+        sw[k] = exp(-dot(dd, dd) * uJbu.x);
+        vec3 dc = col - guide[q.y * uBlocks.x + q.x].rgb;
+        dc2[k] = dot(dc, dc);
+        z[k] = depth[q.y * uBlocks.x + q.x];
+        if (sw[k] > 0.05) m = min(m, dc2[k]);
+    }
+    float ws = 0.0, ds = 0.0;
+    for (int k = 0; k < 16; k++) {
+        float w = sw[k] * exp(-(dc2[k] - m) * uJbu.y);
+        ws += w; ds += w * z[k];
+    }
+    return ds / max(ws, 1.0e-9);
+}
+
+vec4 Q(ivec2 p) { return texelFetch(blurQ, clamp(p, ivec2(0), uQSize - 1), 0); }
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uImgSize.x || p.y >= uImgSize.y) return;
+    vec4 c = imageLoad(img, p);
+    float z = jbu((vec2(p) - uMap.xy) / uMap.z, c.rgb);
+    float r = uRInf * clamp((abs(z - uCoc.x) - uCoc.y) * uCoc.z, 0.0, uCoc.w);
+    float a = smoothstep(uSharp.x, uSharp.y, r);
+    if (a > 0.0) {
+        // Çeyrek görüntüden iki doğrusal ara değer; işaretli yarıçapı bu pikselinkinden çok farklı çeyrek
+        // pikseller (örn. kenarda net özne) payını kaybeder
+        float sp = sign(z - uCoc.x) * r * 0.25;
+        float tol = max(1.0, 0.5 * abs(sp));
+        vec2 qc = (vec2(p) + 0.5) * 0.25 - 0.5;
+        vec2 f = floor(qc);
+        vec2 t = qc - f;
+        ivec2 i = ivec2(f);
+        vec3 b = vec3(0.0);
+        float ws = 0.0;
+        for (int k = 0; k < 4; k++) {
+            ivec2 o = ivec2(k & 1, k >> 1);
+            vec4 v = Q(i + o);
+            float bw = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
+            float d = (v.a - sp) / tol;
+            float w = bw * exp(-d * d) + 1.0e-4 * bw;
+            b += v.rgb * w;
+            ws += w;
+        }
+        b = clamp(b / ws, 0.0, 1.0);
+        vec3 e = vec3(enc(b.r), enc(b.g), enc(b.b));
+        c.rgb = mix(c.rgb, e, a);
+    }
+    imageStore(outImg, p, vec4(c.rgb, 1.0));
+}

@@ -1,0 +1,75 @@
+// Portre (v0.13): çeyrek çözünürlüklü renk ve bulanıklık yarıçapı. Her çeyrek piksel bitmiş görüntünün
+// 4x4 pikselinin ortalamasıdır; doğrusala çevrilir, kırpılmaya yakın parlak noktalar güçlendirilir
+// (bulanıklıkta parlak daireler olsun). Derinlik, blok derinliğinden renk kılavuzlu büyütmeyle (JBU)
+// bulunur; alfa: işaretli yarıçap (çeyrek piksel; artı: odaktan yakın, eksi: uzak).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(rgba8, binding = 0) readonly uniform highp image2D img;
+layout(rgba16f, binding = 1) writeonly uniform highp image2D outQ;
+layout(std430, binding = 6) readonly buffer Depth { float depth[]; };
+layout(std430, binding = 7) readonly buffer Guide { vec4 guide[]; };
+uniform ivec2 uImgSize;
+uniform ivec2 uQSize;
+uniform ivec2 uBlocks;
+uniform vec4 uMap;       // blok → görüntü (pt_guide ile aynı)
+uniform vec2 uJbu;       // 1 / (2 σ_uzay²) (blok), 1 / (2 σ_renk²) (sRGB)
+uniform vec4 uCoc;       // odak, tolerans, 1 / (odak - tolerans), en büyük göreli yarıçap
+uniform float uRInf;     // sonsuzdaki arka planın yarıçapı (bu shader'ın pikseli)
+uniform float uBoost;    // kırpılmış noktada parlaklık çarpanı - 1
+uniform float uZTol;     // aynı derinlik sayılan fark (diyoptri)
+
+// Renk kılavuzlu büyütme: 4x4 komşu blok; renk uzaklığı, en yakın renkli bloğa göre ölçülür (pikselin
+// rengi blok ortalamalarından uzak olsa da, örn. dokulu yüzeyde, en çok benzeyen blok seçilsin).
+float jbu(vec2 bc, vec3 col) {
+    ivec2 f = ivec2(floor(bc));
+    float dc2[16];
+    float z[16];
+    float sw[16];
+    float m = 1.0e9;
+    for (int k = 0; k < 16; k++) {
+        ivec2 g = f + ivec2(k % 4 - 1, k / 4 - 1);
+        ivec2 q = clamp(g, ivec2(0), uBlocks - 1);
+        vec2 dd = vec2(g) - bc;
+        sw[k] = exp(-dot(dd, dd) * uJbu.x);
+        vec3 dc = col - guide[q.y * uBlocks.x + q.x].rgb;
+        dc2[k] = dot(dc, dc);
+        z[k] = depth[q.y * uBlocks.x + q.x];
+        if (sw[k] > 0.05) m = min(m, dc2[k]);
+    }
+    float ws = 0.0, ds = 0.0;
+    for (int k = 0; k < 16; k++) {
+        float w = sw[k] * exp(-(dc2[k] - m) * uJbu.y);
+        ws += w; ds += w * z[k];
+    }
+    return ds / max(ws, 1.0e-9);
+}
+
+float cocOf(float s) { return sign(s) * uRInf * clamp((abs(s) - uCoc.y) * uCoc.z, 0.0, uCoc.w); }
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= uQSize.x || p.y >= uQSize.y) return;
+    // 16 pikselin her birinin derinliği; çeyrek piksel en uzaktakini temsil eder ve rengi yalnız o
+    // derinliğe yakın piksellerden alınır: net öznenin kenarındaki çeyrek pikseller arka planın
+    // bulanıklığına özne rengi taşımasın (özne zaten tam çözünürlükten, net kalır)
+    vec3 lin[16];
+    float zz[16];
+    float zmin = 1.0e9;
+    for (int k = 0; k < 16; k++) {
+        ivec2 a = min(p * 4 + ivec2(k % 4, k / 4), uImgSize - 1);
+        vec3 c = imageLoad(img, a).rgb;
+        float m = max(c.r, max(c.g, c.b));
+        lin[k] = vec3(encInv(c.r), encInv(c.g), encInv(c.b)) * (1.0 + uBoost * smoothstep(0.9, 1.0, m));
+        zz[k] = jbu((vec2(a) - uMap.xy) / uMap.z, c);
+        zmin = min(zmin, zz[k]);
+    }
+    float inv = 1.0 / (2.0 * uZTol * uZTol);
+    vec3 s = vec3(0.0);
+    float ws = 0.0;
+    for (int k = 0; k < 16; k++) {
+        float d = zz[k] - zmin;
+        float w = exp(-d * d * inv);
+        s += lin[k] * w;
+        ws += w;
+    }
+    imageStore(outQ, p, vec4(s / ws, cocOf(zmin - uCoc.x)));
+}

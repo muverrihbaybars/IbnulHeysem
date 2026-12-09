@@ -24,6 +24,8 @@ enum class Step(val key: String, val title: String, val tag: String, val hint: S
     ASTRO_SKY("astro_sky", "Astro: gök hareket modeli", "gök modeli"),
     ASTRO_SEG("astro_seg", "Astro: gök/yer ayrımı", "gök/yer ayrımı"),
     ASTRO_SHAKE("astro_shake", "Astro: sarsıntılı kare atma", "sarsıntı"),
+    PORTRAIT("portrait", "Portre: arka plan bulanıklığı", "portre bulanıklığı", "kapalıysa yalnız derinlik haritası kaydedilir"),
+    PORTRAIT_FILL("portrait_fill", "Portre: dokusuz yerleri doldurma", "derinlik doldurma", "kapalıysa yalnız ölçülen derinlik"),
 }
 
 /** Bir çekimin adım seçimi (değişmez). */
@@ -43,6 +45,8 @@ class Steps private constructor(private val off: Set<Step>) {
     val astroSky get() = get(Step.ASTRO_SKY)
     val astroSeg get() = get(Step.ASTRO_SEG)
     val astroShake get() = get(Step.ASTRO_SHAKE)
+    val portrait get() = get(Step.PORTRAIT)
+    val portraitFill get() = get(Step.PORTRAIT_FILL)
 
     val allOn get() = off.isEmpty()
     /** Kapalı adımlar, kısa adlarla ("gürültü azaltma, ton eşleme"); hepsi açıksa boş. */

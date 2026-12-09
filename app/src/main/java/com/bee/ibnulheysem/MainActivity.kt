@@ -79,6 +79,7 @@ class MainActivity : Activity(), CameraListener {
     private lateinit var btnRaw: TextView
     private lateinit var btnHdr: TextView
     private lateinit var btnNight: TextView
+    private lateinit var btnPortrait: TextView
     private lateinit var btnPro: TextView
     private lateinit var lensRow: LinearLayout
     private lateinit var lensWide: TextView
@@ -136,6 +137,7 @@ class MainActivity : Activity(), CameraListener {
         btnRaw = findViewById(R.id.btnRaw)
         btnHdr = findViewById(R.id.btnHdr)
         btnNight = findViewById(R.id.btnNight)
+        btnPortrait = findViewById(R.id.btnPortrait)
         btnPro = findViewById(R.id.btnPro)
         lensRow = findViewById(R.id.lensRow)
         lensWide = findViewById(R.id.lensWide)
@@ -168,6 +170,7 @@ class MainActivity : Activity(), CameraListener {
         controller.hdrEnabled = prefs.getBoolean("hdr", true)
         controller.nightEnabled = prefs.getBoolean("night", false)
         controller.astroEnabled = prefs.getBoolean("astro", false)
+        controller.portraitEnabled = prefs.getBoolean("portrait", false) && !controller.nightEnabled
         backId = prefs.getString("lens", ID_MAIN) ?: ID_MAIN
         controller.zoom = if (backId == ID_MAIN && prefs.getInt("zoom", 1) == 2) 2 else 1
 
@@ -203,6 +206,8 @@ class MainActivity : Activity(), CameraListener {
             controller.hdrEnabled = !controller.hdrEnabled
             btnHdr.isSelected = controller.hdrEnabled
             prefs.edit().putBoolean("hdr", controller.hdrEnabled).apply()
+            // Portre HDR+ karelerinden yapılır
+            if (!controller.hdrEnabled && controller.portraitEnabled) setPortrait(false)
             controller.updatePreview()
             toast(if (controller.hdrEnabled) "HDR+ açık: çok kareli birleştirme" else "HDR+ kapalı: tek kare")
         }
@@ -214,7 +219,10 @@ class MainActivity : Activity(), CameraListener {
             controller.nightBlockReason()?.let { toastLong("Gece modu kullanılamıyor: $it"); return@setOnClickListener }
             val astroWhy = controller.astroBlockReason()
             when {
-                !controller.nightEnabled -> { controller.nightEnabled = true; controller.astroEnabled = false }
+                !controller.nightEnabled -> {
+                    controller.nightEnabled = true; controller.astroEnabled = false
+                    if (controller.portraitEnabled) setPortrait(false)
+                }
                 !controller.astroEnabled && astroWhy == null -> controller.astroEnabled = true
                 else -> { controller.nightEnabled = false; controller.astroEnabled = false }
             }
@@ -230,6 +238,19 @@ class MainActivity : Activity(), CameraListener {
             })
         }
         updateNightUi(true)
+
+        // Portre (v0.13): HDR+ kareleri + yakına ve sonsuza odaklı iki kare → derinlik → arka plan bulanıklığı
+        btnPortrait.setOnClickListener {
+            if (busy) return@setOnClickListener
+            if (!controller.portraitEnabled) {
+                controller.portraitBlockReason()?.let { toastLong("Portre kullanılamıyor: $it"); return@setOnClickListener }
+            }
+            setPortrait(!controller.portraitEnabled)
+            toast(if (controller.portraitEnabled)
+                "Portre: özneye dokunup odaklayın (0,5–2 m) · çekimden sonra telefonu bir an daha sabit tutun"
+            else "Portre kapalı")
+        }
+        btnPortrait.isSelected = controller.portraitEnabled
 
         btnPro.setOnClickListener {
             val show = proPanel.visibility != View.VISIBLE
@@ -378,6 +399,7 @@ class MainActivity : Activity(), CameraListener {
 
     private fun zoomHint() = when {
         controller.nightEnabled -> "2x: gece modunda kırpılıp büyütülür"
+        controller.portraitEnabled && controller.hdrEnabled -> "2x portre: süper çözünürlük + arka plan bulanıklığı"
         controller.hdrEnabled -> "2x süper çözünürlük: el titremesinden ayrıntı toplanır, telefonu normal tutun"
         else -> "2x: tek kare (HDR+ kapalı)"
     }
@@ -388,6 +410,20 @@ class MainActivity : Activity(), CameraListener {
         lensMain.isSelected = backId == ID_MAIN && controller.zoom == 1
         lensZoom.isSelected = backId == ID_MAIN && controller.zoom == 2
         lensMacro.isSelected = backId == ID_MACRO
+    }
+
+    /** Portre açılınca gece/astro kapanır (ikisi birlikte olmaz). */
+    private fun setPortrait(on: Boolean) {
+        controller.portraitEnabled = on
+        if (on && controller.nightEnabled) {
+            controller.nightEnabled = false; controller.astroEnabled = false
+            prefs.edit().putBoolean("night", false).putBoolean("astro", false).apply()
+            updateNightUi(true)
+            syncAstro()
+            controller.updatePreview()
+        }
+        prefs.edit().putBoolean("portrait", on).apply()
+        btnPortrait.isSelected = on
     }
 
     private fun updateNightUi(capable: Boolean) {
@@ -479,6 +515,10 @@ class MainActivity : Activity(), CameraListener {
         btnHdr.isEnabled = true
         btnHdr.alpha = if (hdrCapable) 1f else 0.4f
         btnHdr.isSelected = controller.hdrEnabled && hdrCapable
+        val portraitOk = controller.portraitBlockReason() == null
+        btnPortrait.isEnabled = true
+        btnPortrait.alpha = if (portraitOk) 1f else 0.4f
+        btnPortrait.isSelected = controller.portraitEnabled && portraitOk
         buildProItems(info)
         lensZoom.isEnabled = !useFront && (info.zoom2Capable || info.id != ID_MAIN)
         hideStatus()
