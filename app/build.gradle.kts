@@ -20,10 +20,12 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = rootProject.file("keystore/ibnulheysem.jks")
-            storePassword = "ibnulheysem2026"
-            keyAlias = "ibnulheysem"
-            keyPassword = "ibnulheysem2026"
+            // İmza anahtarı depoda tutulmaz: GitHub Actions secrets'tan gelir
+            // (SIGNING_KEYSTORE_PATH, SIGNING_STORE_PASSWORD, SIGNING_KEY_ALIAS, SIGNING_KEY_PASSWORD).
+            System.getenv("SIGNING_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let { storeFile = file(it) }
+            storePassword = System.getenv("SIGNING_STORE_PASSWORD")
+            keyAlias = System.getenv("SIGNING_KEY_ALIAS")
+            keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
             enableV1Signing = false
             enableV2Signing = true
             enableV3Signing = true
